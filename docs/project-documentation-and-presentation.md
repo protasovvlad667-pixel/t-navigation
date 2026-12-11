@@ -107,11 +107,14 @@ flowchart LR
     N -->|"Статика frontend/dist"| SPA["React 19 + TypeScript SPA"]
     N -->|"/api/*"| API["FastAPI + Uvicorn (3 воркера)"]
     API --> ENG["engine.py (Детерминированное ядро подбора и плана)"]
-    API --> DIR["directory.py (O(1) индекс 5 796 орг. + стажировки)"]
+    API --> DIR["directory.py + hybrid_search.py (BM25 + 96-dim векторы + RRF)"]
+    API --> HITL["hitl_pipeline.py (PDF с цитатами страниц + HITL-модерация)"]
     API --> DB[("PostgreSQL 18 / SQLite")]
     WRK["maintenance.py worker (фоновый процесс)"] -->|"SSRF-фильтр public_http.py"| EXT["Сайты вузов / Минобрнауки / Работа России"]
+    WRK --> HITL
     WRK --> DB
-    API -->|"Опционально, без PII"| LLM["LLM API (только мягкий совет квиза)"]
+    API -->|"Обезличенный контекст (0% ПДн)"| JEV["TypeSafe AI (Jev — System One)"]
+    API -->|"Опционально, без ПДн"| LLM["LLM API (мягкий совет квиза)"]
 ```
 
 ### Структура репозитория
@@ -120,10 +123,12 @@ flowchart LR
 |---|---|
 | `backend/app/main.py` | HTTP-эндпоинты, сессии, профили, архивация планов, достижения, пресеты |
 | `backend/app/engine.py` | Детерминированный скоринг программ, пересборка плана, автоопределение тем достижений, верификация GitHub, бенчмарк на 25 профилях |
-| `backend/app/directory.py` | Индексация реестров Минобрнауки/Минпросвещения, агрегация по городам, материализация организаций РФ в план, синхронизация «Работы России» |
+| `backend/app/directory.py`, `hybrid_search.py` | Индексация реестров Минобрнауки/Минпросвещения, **гибридный поиск (Okapi BM25 + 96-мерные плотные векторные эмбеддинги + RRF)**, агрегация по городам, материализация организаций РФ в план, синхронизация «Работы России» |
+| `backend/app/system_one.py` | Слой **System One (TypeSafe AI Jev)**: PII-санитайзер (`0% ПДн`), классификация достижений, триаж PDF-правил (anti prompt-injection), роутер поискового интента, таймауты, retry, дневной бюджет, circuit breaker и TTL-кэш |
+| `backend/app/hitl_pipeline.py` | **Human-in-the-Loop (HITL) пайплайн** для сложных и сканированных PDF-правил приёма: постраничный разбор `pypdf` с цитатами и номерами страниц, оценка уверенности Jev и очередь подтверждения куратором |
 | `backend/app/catalog_data.py` | Справочники: 16 отраслей, 12 сфер квиза, 64 навыка, 19 кодов ФГОС, 6 способов поступления в вуз, предметы ЕГЭ |
 | `backend/app/russia_cities.py` | Нормализация 1 491 города РФ, маппинг регионов, совместимость вузов/колледжей/стажировок с отраслями |
-| `backend/app/models.py` + `backend/migrations/` | ORM-модели SQLAlchemy 2.0 и 5 миграций Alembic (`0001`–`0005`) |
+| `backend/app/models.py` + `backend/migrations/` | ORM-модели SQLAlchemy 2.0 и 6 миграций Alembic (`0001`–`0006`) |
 | `backend/app/auth.py`, `request_security.py` | PBKDF2-пароли, HttpOnly-сессии (HMAC-дайджест в БД), CSRF-проверка Origin/Sec-Fetch-Site/X-TN-Browser, rate-limiting и login-backoff |
 | `backend/app/public_http.py` | SSRF-граница: запрет приватных/link-local/loopback IP и небезопасных редиректов |
 | `backend/app/agent.py`, `admission_parser.py`, `career_listings.py`, `metro_monitor.py`, `education_sync.py` | Мониторинг официальных сайтов, парсинг HTML/JSON-LD/PDF/DOCX/XLSX, отслеживание изменений с хешированием |
@@ -174,7 +179,13 @@ flowchart LR
 | | `PATCH /api/plans/{id}/steps/{step_id}` | Отметка шага выполненным / снятие отметки с пересчётом графика |
 | | `POST /api/profiles/{id}/archive-plan` | Перенос текущего плана в историю («Сменить цель») |
 | | `POST /api/plans/{id}/restore` | Восстановление прошлого плана из истории со всем прогрессом |
-| **Портфолио** | `POST /api/profiles/{id}/achievements` | Добавление проекта GitHub (живая проверка API), диплома или сертификата |
+| **Портфолио** | `POST /api/profiles/{id}/achievements` | Добавление проекта GitHub (живая проверка API), диплома или сертификата (+ Jev уточнение тем) |
+| **System One (Jev) и HITL PDF** | `GET /api/ai/status` | Статус System One (Jev), гибридного поиска и очереди HITL (без секретов) |
+| | `POST /api/ai/classify-achievement` | Классификация обезличенного названия достижения (детерминированные правила + Jev) |
+| | `GET /api/hitl/reviews` | Очередь проверки сложных PDF-правил приёма с цитатами и номерами страниц |
+| | `POST /api/hitl/ingest-pdf` | Загрузка PDF-файла правил приёма (до 5 МБ) → постраничный разбор + триаж Jev |
+| | `POST /api/hitl/analyze` | Анализ текста или публичного URL PDF (через SSRF-границу `PublicHTTP`) |
+| | `POST /api/hitl/reviews/{id}/decision` | Решение куратора (подтвердить/отклонить) в очереди HITL |
 | **Демо и стенд** | `POST /api/presets/{preset_key}` | Загрузка примера (`school_it`, `spo_combo`, `parent_view`) |
 | | `GET/POST /api/demo/synthetic-vuz` | Чтение и переключение версий правил синтетического вуза (`v1`/`v2`/`v3`) |
 | | `POST /api/agent/check` | Запуск проверки источников и автопересчёта затронутых планов |
