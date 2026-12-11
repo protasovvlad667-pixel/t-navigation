@@ -28,6 +28,7 @@ const paths = {
   demo: '/demo-console',
   auth: '/auth',
   directory: '/catalog',
+  hitl: '/hitl',
 };
 
 export type Screen = keyof typeof paths;

@@ -418,6 +418,12 @@ export interface DirectoryEntry {
   program_scope?: boolean;
   eligibility?: string | null;
   publisher?: string;
+  search_meta?: {
+    bm25_score: number;
+    vector_score: number;
+    match_kind: string;
+    matched_concepts: string[];
+  };
 }
 
 export interface DirectoryResult {
@@ -430,6 +436,95 @@ export interface DirectoryResult {
   year: number | null;
   sync_state: 'updated' | 'partial' | 'pending' | 'unavailable' | null;
   synced_at: string | null;
+  search_mode?: string;
+  search_concepts?: string[];
+  jev_intent?: {
+    industry: string;
+    confidence: number;
+    target_kind?: string | null;
+    model?: string | null;
+  } | null;
+}
+
+export interface SystemOneStatus {
+  enabled: boolean;
+  configured: boolean;
+  available: boolean;
+  model: string | null;
+  prompt_version: string;
+  daily_used: number;
+  daily_budget: number;
+  circuit_open: boolean;
+  pii_policy: string;
+}
+
+export interface AchievementClassifyResult {
+  topics: string[];
+  explicit_topics: string[];
+  source: 'deterministic' | 'jev_system_one' | 'deterministic+jev';
+  pii_redacted: boolean;
+  jev: {
+    model: string;
+    latency_ms: number;
+    cached: boolean;
+    is_valid_prob: number;
+    primary_topic: string | null;
+    primary_confidence: number;
+    topics: string[];
+  } | null;
+}
+
+export interface HitlFact {
+  kind: string;
+  text: string;
+  quote?: string;
+  page?: number;
+  year?: number | null;
+  url?: string;
+}
+
+export interface HitlReviewItem {
+  id: number;
+  source_id: string | null;
+  institution_title: string;
+  document_title: string;
+  source_url: string;
+  kind: 'university' | 'college';
+  content_sha256: string;
+  status: 'pending_review' | 'auto_verified' | 'approved' | 'rejected';
+  parser_mode: string;
+  pages_count: number;
+  chars_per_page: number;
+  confidence: number;
+  jev_assessment: {
+    model?: string;
+    is_admission_rules?: number;
+    prompt_injection_risk?: number;
+    document_category?: string;
+    category_confidence?: number;
+    extraction_clarity?: number;
+  };
+  extracted_facts: HitlFact[];
+  extracted_programs: { code: string; title: string; page?: number }[];
+  review_reason: string;
+  reviewed_by: string | null;
+  review_note: string | null;
+  reviewed_at: string | null;
+  created_at: string | null;
+}
+
+export interface HitlCounts {
+  pending_review: number;
+  auto_verified: number;
+  approved: number;
+  rejected: number;
+  total: number;
+}
+
+export interface HitlReviewsResponse {
+  items: HitlReviewItem[];
+  counts: HitlCounts;
+  system_one: SystemOneStatus;
 }
 
 export interface SourceMonitor {

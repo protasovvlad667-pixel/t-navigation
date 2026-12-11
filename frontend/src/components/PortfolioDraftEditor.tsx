@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { api } from '../api';
 import { inferTopicsFromTitle } from '../app/achievementTopics';
 import type { AchievementItem, TopicMeta } from '../types';
 
@@ -41,6 +42,8 @@ export function PortfolioDraftEditor({
   const [customTitle, setCustomTitle] = useState('');
   const [manualTopic, setManualTopic] = useState<string | null>(null);
   const [editingTopic, setEditingTopic] = useState(false);
+  const [jevTopics, setJevTopics] = useState<string[] | null>(null);
+  const [jevConfidence, setJevConfidence] = useState<number | null>(null);
   const [localError, setLocalError] = useState('');
 
   const sortedTopics = useMemo(() => {
@@ -61,7 +64,41 @@ export function PortfolioDraftEditor({
     [customTitle, kind, sortedTopics, industryName],
   );
 
-  const activeSlugs = manualTopic ? [manualTopic] : inferred.slugs;
+  // Если словарь не распознал редкое название олимпиады/курса — уточняем тему через System One (Jev)
+  useEffect(() => {
+    const trimmed = customTitle.trim();
+    if (kind === 'github' || manualTopic || inferred.exactMatch || trimmed.length < 5) {
+      setJevTopics(null);
+      setJevConfidence(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      api.classifyAchievement({ title: trimmed, kind, industry: industryName }, controller.signal)
+        .then((res) => {
+          if (controller.signal.aborted) return;
+          if (res.source !== 'deterministic' && res.topics.length > 0) {
+            setJevTopics(res.topics);
+            setJevConfidence(res.jev?.primary_confidence ?? null);
+          } else {
+            setJevTopics(null);
+            setJevConfidence(null);
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) {
+            setJevTopics(null);
+            setJevConfidence(null);
+          }
+        });
+    }, 450);
+    return () => {
+      window.clearTimeout(timer);
+      controller.abort();
+    };
+  }, [customTitle, kind, manualTopic, inferred.exactMatch, industryName]);
+
+  const activeSlugs = manualTopic ? [manualTopic] : (jevTopics ?? inferred.slugs);
 
   useEffect(() => {
     setKind(isTechIndustry(industryName) ? 'github' : 'olympiad');
@@ -206,9 +243,11 @@ export function PortfolioDraftEditor({
                   <span className="meta">
                     {manualTopic
                       ? 'Выбранная тема для плана'
-                      : inferred.exactMatch
-                        ? (activeSlugs.length === 1 ? 'Зачтётся в плане по теме' : 'Зачтётся в плане по темам')
-                        : 'Подобрали по вашей отрасли — можно изменить'}
+                      : jevTopics
+                        ? `Определено System One (Jev${jevConfidence ? `, уверенность ${Math.round(jevConfidence * 100)}%` : ''})`
+                        : inferred.exactMatch
+                          ? (activeSlugs.length === 1 ? 'Зачтётся в плане по теме' : 'Зачтётся в плане по темам')
+                          : 'Подобрали по вашей отрасли — можно изменить'}
                   </span>
                   <strong>
                     {activeSlugs.map((slug) => topicTitleBySlug.get(slug) || slug).join(' · ') || 'Не определена'}

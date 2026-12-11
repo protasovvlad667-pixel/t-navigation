@@ -1,6 +1,7 @@
 import type {
   CatalogMeta, QuizResult, ProfileData, EvaluationResult, PlanData, PlanHistoryItem, RussianCityItem,
-  AchievementItem, SyntheticStatus, AgentRunResult, BenchmarkResult, UserInfo, DirectoryKind, DirectoryResult, SourceConditions, CityCoverage,
+  AchievementItem, SyntheticStatus, AgentRunResult, BenchmarkResult, UserInfo, DirectoryKind, DirectoryResult,
+  SourceConditions, CityCoverage, AchievementClassifyResult, HitlReviewsResponse, HitlReviewItem, HitlCounts,
 } from './types';
 
 export const SESSION_EXPIRED = 'tn-session-expired';
@@ -12,7 +13,9 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
   const timeout = AbortSignal.timeout(timeoutMs);
   const headers = new Headers(init.headers);
   headers.set('X-TN-Browser', '1');
-  if (init.body) headers.set('Content-Type', 'application/json');
+  if (init.body && !(init.body instanceof Blob) && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
   try {
     const response = await fetch(url, {
       ...init, headers, credentials: 'same-origin',
@@ -216,4 +219,56 @@ export const api = {
   runBenchmark: (key: string) => request<BenchmarkResult>('/api/metrics/benchmark', {
     method: 'POST', headers: { 'X-Demo-Key': key }, timeoutMs: 30_000,
   }),
+
+  classifyAchievement: (payload: { title: string; kind: string; industry?: string }, signal?: AbortSignal) =>
+    request<AchievementClassifyResult>('/api/ai/classify-achievement', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+      timeoutMs: 12_000,
+    }),
+
+  listHitlReviews: (status?: string, signal?: AbortSignal) =>
+    request<HitlReviewsResponse>(
+      status ? `/api/hitl/reviews?${new URLSearchParams({ status })}` : '/api/hitl/reviews',
+      { signal },
+    ),
+
+  ingestHitlPdf: (
+    file: File,
+    params: { institution_title: string; document_title: string; kind: 'university' | 'college'; source_url?: string },
+  ) =>
+    request<{ review: HitlReviewItem; counts: HitlCounts }>(
+      `/api/hitl/ingest-pdf?${new URLSearchParams({
+        institution_title: params.institution_title,
+        document_title: params.document_title,
+        kind: params.kind,
+        source_url: params.source_url || '',
+      })}`,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/pdf' },
+        body: file,
+        timeoutMs: 30_000,
+      },
+    ),
+
+  analyzeHitlDocument: (payload: {
+    institution_title: string;
+    document_title: string;
+    kind: 'university' | 'college';
+    source_url?: string;
+    text?: string;
+  }) =>
+    request<{ review: HitlReviewItem; counts: HitlCounts }>('/api/hitl/analyze', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      timeoutMs: 30_000,
+    }),
+
+  decideHitlReview: (reviewId: number, payload: { decision: 'approved' | 'rejected' | 'pending_review'; note?: string }) =>
+    request<{ review: HitlReviewItem; counts: HitlCounts }>(`/api/hitl/reviews/${reviewId}/decision`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
 };

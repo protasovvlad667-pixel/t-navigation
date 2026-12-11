@@ -9,6 +9,7 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { DashboardPlan } from './components/DashboardPlan';
 import { ParentDashboard } from './components/ParentDashboard';
 import { NationalCatalog } from './components/NationalCatalog';
+import { HitlReviewConsole } from './components/HitlReviewConsole';
 import { DemoConsole } from './components/DemoConsole';
 import { SidebarDrawer } from './components/SidebarDrawer';
 import { SkillPicker } from './components/SkillPicker';
@@ -850,7 +851,17 @@ export default function App() {
 
         {screen === 'directory' && (
           <ErrorBoundary>
-            <NationalCatalog onBuildPlanForItem={buildPlanFromCatalogItem} />
+            <NationalCatalog onBuildPlanForItem={buildPlanFromCatalogItem} onOpenHitl={() => navigate('hitl')} />
+          </ErrorBoundary>
+        )}
+
+        {screen === 'hitl' && (
+          <ErrorBoundary>
+            <HitlReviewConsole
+              user={user && !isExample ? user : null}
+              onBack={() => navigate('directory', true)}
+              onOpenAuth={openAuthScreen}
+            />
           </ErrorBoundary>
         )}
 

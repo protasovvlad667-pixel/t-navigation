@@ -8,6 +8,7 @@ import type { DirectoryEntry, DirectoryKind, DirectoryResult } from '../types';
 
 interface Props {
   onBuildPlanForItem?: (item: DirectoryEntry) => Promise<void>;
+  onOpenHitl?: () => void;
 }
 
 const TABS: [DirectoryKind, string][] = [
@@ -37,7 +38,7 @@ function pluralCount(n: number, kind: DirectoryKind): string {
   return `${n.toLocaleString('ru-RU')} ${word}`;
 }
 
-export function NationalCatalog({ onBuildPlanForItem }: Props) {
+export function NationalCatalog({ onBuildPlanForItem, onOpenHitl }: Props) {
   const [kind, setKind] = useState<DirectoryKind>(() => readInitialKind());
   const [query, setQuery] = useState(() => new URLSearchParams(window.location.search).get('q') ?? '');
   const [city, setCity] = useState(() => new URLSearchParams(window.location.search).get('city') ?? '');
@@ -157,12 +158,12 @@ export function NationalCatalog({ onBuildPlanForItem }: Props) {
         />
 
         <label>
-          {education ? 'Поиск вуза, колледжа или специальности' : 'Поиск компании, роли или направления'}
+          {education ? 'Умный поиск вуза, колледжа, профессии или смысла запроса' : 'Умный поиск компании, роли или направления'}
           <input
             type="search"
             value={query}
             maxLength={160}
-            placeholder={education ? 'Например, МГТУ, КФУ или программирование' : 'Например, Т-Банк, тестировщик, аналитик'}
+            placeholder={education ? 'Например, МГТУ, «делать игры и нейросети», «лечить животных» или 09.02.07' : 'Например, Т-Банк, «анализ данных и Python», тестировщик'}
             onChange={(event) => { beginSearch(); setQuery(event.target.value); setPage(1); }}
           />
         </label>
@@ -174,6 +175,24 @@ export function NationalCatalog({ onBuildPlanForItem }: Props) {
             {pluralCount(result.total, kind)}
             {city && <> · г. {city}</>}
             {!city && region && <> · {region}</>}
+            {query.trim() && result.search_mode === 'hybrid_bm25_vector' && (
+              <>
+                {' · '}
+                <span>Умный поиск (BM25 + семантика)</span>
+              </>
+            )}
+            {result.jev_intent?.industry && (
+              <>
+                {' · '}
+                <span>Направление (Jev): {result.jev_intent.industry}</span>
+              </>
+            )}
+            {result.search_concepts && result.search_concepts.length > 0 && (
+              <>
+                {' · '}
+                <span>{result.search_concepts.slice(0, 2).join(', ')}</span>
+              </>
+            )}
           </>
         ) : null}
       </div>
@@ -205,6 +224,11 @@ export function NationalCatalog({ onBuildPlanForItem }: Props) {
                       <span className="meta">
                         {[...new Set([item.institution, item.city, item.region, item.type && TYPE_LABEL[item.type], item.salary].filter(Boolean))].join(' · ')}
                       </span>
+                      {query.trim() && item.search_meta && item.search_meta.matched_concepts.length > 0 && (
+                        <span className="meta">
+                          Совпадение: {item.search_meta.match_kind === 'semantic' ? 'по смыслу' : 'BM25 + смысл'} · {item.search_meta.matched_concepts.slice(0, 2).join(', ')}
+                        </span>
+                      )}
                     </div>
                     {onBuildPlanForItem && (
                       <button
@@ -257,6 +281,13 @@ export function NationalCatalog({ onBuildPlanForItem }: Props) {
           <span className="meta">Страница {page} из {pages}</span>
           <button type="button" className="ghost" disabled={busy || page === pages} onClick={() => changePage(page + 1)}>Дальше</button>
         </nav>
+      )}
+      {onOpenHitl && (
+        <div className="line" style={{ justifyContent: 'flex-end', marginTop: 12 }}>
+          <button type="button" className="ghost" onClick={onOpenHitl}>
+            Проверка PDF-правил приёма (HITL) →
+          </button>
+        </div>
       )}
       {result && (
         <p className="note directory-attribution">
