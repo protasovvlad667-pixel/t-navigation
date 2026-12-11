@@ -1352,6 +1352,13 @@ mark { background: var(--p); padding: 1px 4px; border-radius: 4px; color: inheri
 .table th, .table td { padding: 10px 10px; border-bottom: 1px solid #eceef2; text-align: left; vertical-align: top; }
 .table th { font-weight: 500; color: var(--muted); font-size: 14px; }
 .scroll { overflow-x: auto; width: 100%; }
+.compare-panel { gap: 12px; }
+.compare-table { min-width: 520px; }
+.compare-table thead th { color: var(--ink); vertical-align: top; }
+.compare-table tbody tr:last-child th,
+.compare-table tbody tr:last-child td { border-bottom: 0; }
+.compare-col-head { display: flex; flex-direction: column; gap: 2px; min-width: 150px; }
+.compare-col-head strong { font-size: 15px; font-weight: 600; color: var(--ink); }
 
 /* ---------- FAQ / Details ---------- */
 details { padding: 14px 18px; border-radius: 16px; margin-bottom: 10px; }

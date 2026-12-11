@@ -426,6 +426,16 @@ export interface DirectoryEntry {
   };
 }
 
+export interface SpecialtyCodeInfo {
+  code: string;
+  group: string;
+  ugs_title: string;
+  profession: string;
+  industry: string;
+  level: 'college' | 'university';
+  level_label: string;
+}
+
 export interface DirectoryResult {
   items: DirectoryEntry[];
   total: number;
@@ -444,6 +454,7 @@ export interface DirectoryResult {
     target_kind?: string | null;
     model?: string | null;
   } | null;
+  code_info?: SpecialtyCodeInfo | null;
 }
 
 export interface SystemOneStatus {
@@ -505,7 +516,14 @@ export interface HitlReviewItem {
     extraction_clarity?: number;
   };
   extracted_facts: HitlFact[];
-  extracted_programs: { code: string; title: string; page?: number }[];
+  extracted_programs: {
+    code: string;
+    title: string;
+    page?: number;
+    ugs_title?: string;
+    profession?: string;
+    level_label?: string;
+  }[];
   review_reason: string;
   reviewed_by: string | null;
   review_note: string | null;

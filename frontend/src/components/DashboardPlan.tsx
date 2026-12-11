@@ -329,6 +329,95 @@ export function DashboardPlan({
 
   const planTargetsSummary = plan?.selected_programs.map((sp) => sp.institution).join(' · ') || '';
 
+  const selectedComparisonItems = useMemo(() => {
+    type CompareRow = {
+      key: string;
+      institution: string;
+      title: string;
+      kindLabel: string;
+      city: string;
+      format: string;
+      costLabel: string;
+      deadlineLabel: string;
+      workloadLabel: string;
+      chanceLabel: string;
+      sourceUrl: string;
+      onRemove: () => void;
+    };
+    const rows: CompareRow[] = [];
+    for (const p of evaluation.recommended) {
+      if (!selectedIds.includes(p.id)) continue;
+      rows.push({
+        key: `prog-${p.id}`,
+        institution: p.institution,
+        title: p.title,
+        kindLabel: p.is_synthetic ? 'Учебный пример' : TYPE_LABEL[p.type] || p.type,
+        city: p.city,
+        format: p.format || 'Очно',
+        costLabel: fmtRub(p.annual_cost_rub),
+        deadlineLabel: `до ${fmtShort(p.deadline_date)}`,
+        workloadLabel: p.required_hours > 0 ? `~${p.required_hours} ч` : 'По плану',
+        chanceLabel: p.budget_chance || '—',
+        sourceUrl: p.source_url,
+        onRemove: () => toggleProgram(p.id),
+      });
+    }
+    if (cityDir && selectedDirIds.length > 0) {
+      for (const u of cityDir.universities) {
+        if (!selectedDirIds.includes(u.id)) continue;
+        rows.push({
+          key: `dir-${u.id}`,
+          institution: u.short_title || u.title,
+          title: u.title,
+          kindLabel: 'Вуз',
+          city: u.city,
+          format: 'Очно / по сайту вуза',
+          costLabel: 'Уточняется на сайте',
+          deadlineLabel: 'По календарю приёма',
+          workloadLabel: 'По базовому треку',
+          chanceLabel: 'По ЕГЭ / ВИ',
+          sourceUrl: u.website || u.source_url,
+          onRemove: () => toggleDirectoryItem(u.id),
+        });
+      }
+      for (const c of cityDir.colleges) {
+        if (!selectedDirIds.includes(c.id)) continue;
+        rows.push({
+          key: `dir-${c.id}`,
+          institution: c.short_title || c.title,
+          title: c.title,
+          kindLabel: c.is_college_at_vuz ? 'Колледж при вузе' : 'Колледж',
+          city: c.city,
+          format: 'Очно',
+          costLabel: 'Бюджет / договор',
+          deadlineLabel: 'До 15 августа',
+          workloadLabel: 'По базовому треку',
+          chanceLabel: 'По аттестату',
+          sourceUrl: c.website || c.source_url,
+          onRemove: () => toggleDirectoryItem(c.id),
+        });
+      }
+      for (const it of cityDir.internships) {
+        if (!selectedDirIds.includes(it.id)) continue;
+        rows.push({
+          key: `dir-${it.id}`,
+          institution: it.institution || 'Работодатель',
+          title: it.title,
+          kindLabel: 'Стажировка',
+          city: it.region,
+          format: it.format || 'Уточняется',
+          costLabel: it.salary || 'Бесплатный отбор',
+          deadlineLabel: 'Набор открыт',
+          workloadLabel: 'По вакансии',
+          chanceLabel: 'Отбор / портфолио',
+          sourceUrl: it.source_url,
+          onRemove: () => toggleDirectoryItem(it.id),
+        });
+      }
+    }
+    return rows;
+  }, [evaluation.recommended, selectedIds, cityDir, selectedDirIds]);
+
   const renderCuratedCard = (p: ProgramCard) => {
     const on = selectedIds.includes(p.id);
     const placeKind = p.type === 'college' ? 'в колледж' : p.type === 'internship' ? 'на стажировку' : 'в вуз';
@@ -1079,7 +1168,90 @@ export function DashboardPlan({
             </div>
           )}
 
-          {shared.slugs.size > 0 && <p className="note">У выбранных целей есть общие темы — экономия {shared.saved} ч.</p>}
+          {/* Компактная таблица сравнения 2–3 выбранных вариантов рядом */}
+          {selectedComparisonItems.length >= 2 && (
+            <section className="panel stack compare-panel" aria-label="Сравнение выбранных вариантов">
+              <div className="line" style={{ flexWrap: 'wrap', gap: 8 }}>
+                <h2 className="small-heading" style={{ margin: 0 }}>
+                  Сравнение выбранных вариантов ({selectedComparisonItems.length})
+                </h2>
+                {shared.slugs.size > 0 && (
+                  <span className="tag y">Общие темы экономят {shared.saved} ч</span>
+                )}
+              </div>
+              <div className="scroll">
+                <table className="table compare-table">
+                  <thead>
+                    <tr>
+                      <th scope="col">Параметр</th>
+                      {selectedComparisonItems.map((item) => (
+                        <th scope="col" key={item.key}>
+                          <div className="compare-col-head">
+                            <strong>{item.institution}</strong>
+                            <span className="meta">{item.title}</span>
+                          </div>
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr>
+                      <th scope="row">Тип и город</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}>{item.kindLabel} · {item.city}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th scope="row">Формат</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}>{item.format}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th scope="row">Стоимость / оплата</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}><strong>{item.costLabel}</strong></td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th scope="row">Срок подачи</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}>{item.deadlineLabel}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th scope="row">Подготовка и шансы</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}>{item.workloadLabel} · {item.chanceLabel}</td>
+                      ))}
+                    </tr>
+                    <tr>
+                      <th scope="row">Источник</th>
+                      {selectedComparisonItems.map((item) => (
+                        <td key={item.key}>
+                          <div className="line" style={{ gap: 10, flexWrap: 'wrap' }}>
+                            {item.sourceUrl && <ExternalLink href={item.sourceUrl}>Сайт ↗</ExternalLink>}
+                            <button
+                              type="button"
+                              className="link"
+                              disabled={busy}
+                              onClick={item.onRemove}
+                            >
+                              Убрать
+                            </button>
+                          </div>
+                        </td>
+                      ))}
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          {shared.slugs.size > 0 && selectedComparisonItems.length < 2 && (
+            <p className="note">У выбранных целей есть общие темы — экономия {shared.saved} ч.</p>
+          )}
 
           {/* Закреплённая панель сборки плана — всегда под рукой, как только выбрали хотя бы 1 вариант */}
           {hasAnyOptions && (

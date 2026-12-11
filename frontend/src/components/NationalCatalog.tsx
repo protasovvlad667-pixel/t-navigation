@@ -197,6 +197,32 @@ export function NationalCatalog({ onBuildPlanForItem, onOpenHitl }: Props) {
         ) : null}
       </div>
 
+      {!busy && result?.code_info && (
+        <div className="summary-strip" role="region" aria-label="Расшифровка кода специальности">
+          <div className="stack" style={{ gap: 2 }}>
+            <strong>Код {result.code_info.code} · {result.code_info.ugs_title}</strong>
+            <span className="meta">
+              {result.code_info.level_label} · {result.code_info.profession} · {result.code_info.industry}
+            </span>
+          </div>
+          {result.code_info.level !== kind && (result.code_info.level === 'college' || result.code_info.level === 'university') && (
+            <button
+              type="button"
+              className="ghost"
+              onClick={() => {
+                const nextKind = result.code_info!.level;
+                beginSearch();
+                setKind(nextKind);
+                setPage(1);
+                syncUrlParams({ kind: nextKind });
+              }}
+            >
+              Показать {result.code_info.level === 'college' ? 'колледжи' : 'вузы'} →
+            </button>
+          )}
+        </div>
+      )}
+
       {error && (
         <div className="stack">
           <p role="alert">{error}</p>

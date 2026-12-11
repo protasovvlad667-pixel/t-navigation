@@ -321,7 +321,10 @@ export function HitlReviewConsole({ user, onBack, onOpenAuth }: Props) {
 
                 {item.extracted_programs.length > 0 && (
                   <p className="meta" style={{ margin: 0 }}>
-                    Коды специальностей: {item.extracted_programs.slice(0, 6).map((p) => `${p.code} (${p.title})`).join(', ')}
+                    Коды специальностей:{' '}
+                    {item.extracted_programs.slice(0, 6).map((p) => (
+                      `${p.code} (${p.title}${p.profession ? ` · ${p.profession}` : ''})`
+                    )).join(', ')}
                   </p>
                 )}
 
