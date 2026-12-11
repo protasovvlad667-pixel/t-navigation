@@ -91,6 +91,7 @@ class _SystemOneRuntime:
         self.daily_used = 0
         self.consecutive_failures = 0
         self.circuit_open_until = 0.0
+        self.last_error: Optional[str] = None
         self.cache: OrderedDict[str, tuple[float, dict]] = OrderedDict()
 
     def _rollover_day(self) -> None:
@@ -112,16 +113,18 @@ class _SystemOneRuntime:
         self.daily_used += 1
         self.consecutive_failures = 0
         self.circuit_open_until = 0.0
+        self.last_error = None
 
-    def record_failure(self) -> None:
+    def record_failure(self, reason: str = "", *, open_immediately: bool = False) -> None:
         self._rollover_day()
+        self.last_error = reason or "unavailable"
         self.consecutive_failures += 1
-        if self.consecutive_failures >= _CIRCUIT_FAILURE_THRESHOLD:
+        if open_immediately or self.consecutive_failures >= _CIRCUIT_FAILURE_THRESHOLD:
             self.circuit_open_until = time.monotonic() + _CIRCUIT_COOLDOWN_SECONDS
             logger.warning(
-                "TypeSafe Jev circuit breaker opened for %.0fs after %d failures",
+                "TypeSafe Jev circuit breaker opened for %.0fs (%s)",
                 _CIRCUIT_COOLDOWN_SECONDS,
-                self.consecutive_failures,
+                self.last_error,
             )
 
     def cache_get(self, key: str) -> Optional[dict]:
@@ -189,6 +192,7 @@ def system_one_status() -> Dict[str, Any]:
         "daily_used": _runtime.daily_used,
         "daily_budget": config.TYPESAFE_DAILY_BUDGET,
         "circuit_open": circuit_open,
+        "last_error": _runtime.last_error,
         "pii_policy": "0% ПДн: ФИО, email, телефоны, школа, ID и оценки вырезаются до вызова API",
     }
 
@@ -231,11 +235,15 @@ async def _call_system_one(
     }
 
     ssl_ctx = ssl.create_default_context(cafile=certifi.where())
+    client_kwargs: Dict[str, Any] = {"timeout": _TIMEOUT_SECONDS, "verify": ssl_ctx}
+    if config.TYPESAFE_PROXY_URL:
+        client_kwargs["proxy"] = config.TYPESAFE_PROXY_URL
     started = time.perf_counter()
     last_error = None
+    open_immediately = False
     for attempt in range(_MAX_RETRIES):
         try:
-            async with httpx.AsyncClient(timeout=_TIMEOUT_SECONDS, verify=ssl_ctx) as client:
+            async with httpx.AsyncClient(**client_kwargs) as client:
                 resp = await client.post(url, headers=headers, json=payload)
             if resp.status_code == 200:
                 data = resp.json()
@@ -258,8 +266,9 @@ async def _call_system_one(
                     )
                     return result
             last_error = f"HTTP {resp.status_code}"
-            if resp.status_code in (400, 401, 403):
-                # Клиентская ошибка — повтор бессмысленен
+            if resp.status_code in (400, 401, 403, 451):
+                # Клиентская или гео-блокировка — повтор бессмысленен
+                open_immediately = resp.status_code in (401, 403, 451)
                 break
         except (httpx.HTTPError, ValueError, OSError) as exc:
             last_error = type(exc).__name__
@@ -267,7 +276,7 @@ async def _call_system_one(
         if attempt + 1 < _MAX_RETRIES:
             await asyncio.sleep(0.35 * (2 ** attempt))
 
-    _runtime.record_failure()
+    _runtime.record_failure(last_error or "unavailable", open_immediately=open_immediately)
     logger.warning("TypeSafe Jev unavailable (%s); falling back to deterministic logic", last_error)
     return None
 

@@ -27,6 +27,7 @@ TYPESAFE_ENABLED = os.getenv("TYPESAFE_ENABLED", "true").lower() == "true"
 TYPESAFE_BASE_URL = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
 TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
 TYPESAFE_MODEL = os.getenv("TYPESAFE_MODEL", "jev-latest")
+TYPESAFE_PROXY_URL = os.getenv("TYPESAFE_PROXY_URL", "")
 TYPESAFE_DAILY_BUDGET = max(1, int(os.getenv("TYPESAFE_DAILY_BUDGET", "500")))
 TYPESAFE_CONFIGURED = bool(TYPESAFE_API_KEY and TYPESAFE_API_KEY != "your-typesafe-api-key")
 TYPESAFE_AVAILABLE = APP_ENV != "test" and TYPESAFE_ENABLED and TYPESAFE_CONFIGURED
