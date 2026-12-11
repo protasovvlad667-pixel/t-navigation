@@ -20,7 +20,7 @@ test('a guest can open a plan and refresh its URL without storing a token', asyn
   }));
   await page.reload();
   await expect(page).toHaveURL(/\/auth$/);
-  await expect(page.getByRole('alert')).toHaveText('Сессия истекла. Войди снова.');
+  await expect(page.getByRole('alert')).toHaveText('Сессия истекла. Войдите снова.');
 });
 
 test('the catalog hides previous results immediately when a new search starts', async ({ page }) => {
@@ -39,7 +39,7 @@ test('the catalog hides previous results immediately when a new search starts', 
   await expect(page.getByRole('status')).toContainText('Ищем');
   await expect(results.getByRole('listitem')).toHaveCount(0);
   release();
-  await expect(page.getByRole('status')).toHaveText('0 записей');
+  await expect(page.getByRole('status')).toHaveText('0 вузов');
 });
 
 test('the API client reports a timeout', async ({ page }) => {
@@ -55,7 +55,7 @@ test('the API client reports a timeout', async ({ page }) => {
     catch (error) { return (error as Error).message; }
     return '';
   });
-  expect(message).toBe('Сервис долго не отвечает. Попробуй ещё раз.');
+  expect(message).toBe('Сервис долго не отвечает. Попробуйте ещё раз.');
 });
 
 test('catalog navigation and keyboard landmarks pass the accessibility smoke check', async ({ page }) => {

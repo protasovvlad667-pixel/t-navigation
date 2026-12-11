@@ -37,28 +37,31 @@ export function DemoConsole({ onAgentUpdated, onOpenSpoPlan }: Props) {
   const model = status?.llm_model || 'LLM';
 
   return (
-    <div>
+    <section className="focused-page">
       <h1>Стенд защиты</h1>
       <p className="desc">Меняем правила вуза → агент находит изменения → план студента пересобирается без потери прогресса.</p>
 
-      {error && <div className="alert bad" style={{ marginBottom: 24 }}><strong>Ошибка</strong><span>{error}</span></div>}
+      {error && <p className="alert bad" role="alert">{error}</p>}
 
-      <label className="block narrow">
-        Ключ администратора стенда
-        <input type="password" autoComplete="off" value={adminKey} onChange={(event) => setAdminKey(event.target.value)} />
-      </label>
+      <div className="panel demo-key">
+        <label>
+          Ключ администратора стенда
+          <input type="password" autoComplete="off" aria-describedby="demo-key-help" value={adminKey} onChange={(event) => setAdminKey(event.target.value)} />
+        </label>
+        <p className="note" id="demo-key-help">Ключ нужен для изменения правил и запуска проверок.</p>
+      </div>
 
-      <div className="two">
-        {/* 1. Синтетический вуз */}
-        <div className="panel">
-          <div><h2 className="small-heading">Правила на сайте вуза</h2></div>
-          <p className="note">Тестовый вуз «Сириус-Тех». Выбери, какая версия правил сейчас опубликована.</p>
+      <details name="demo-tools">
+        <summary>Правила на сайте вуза</summary>
+        <div className="stack">
+          <p className="note">Тестовый вуз «Сириус-Тех». Выберите, какая версия правил сейчас опубликована.</p>
           <div className="options" style={{ width: '100%' }}>
             {status?.versions.map((v) => (
               <button
                 key={v.version}
                 disabled={!adminKey || busy !== null}
                 className={`opt ${status.current_version === v.version ? 'active' : ''}`}
+                aria-pressed={status.current_version === v.version}
                 onClick={() => switchVersion(v.version)}
               >
                 <span className="dot" />
@@ -71,10 +74,11 @@ export function DemoConsole({ onAgentUpdated, onOpenSpoPlan }: Props) {
           </div>
           <a className="link" href="/synthetic-vuz" target="_blank" rel="noreferrer">Открыть страницу вуза ↗</a>
         </div>
+      </details>
 
-        {/* 2. Агент */}
-        <div className="panel">
-          <div><h2 className="small-heading">ИИ-агент</h2></div>
+      <details name="demo-tools">
+        <summary>Проверка источников</summary>
+        <div className="stack">
           <p className="note">Читает только публичные страницы — персональные данные в LLM не попадают.</p>
           <label className="row" style={{ fontWeight: 400, cursor: 'pointer', gap: 10 }}>
             <input type="checkbox" disabled={!status?.llm_model} checked={useLlm} onChange={(e) => setUseLlm(e.target.checked)} />
@@ -98,12 +102,12 @@ export function DemoConsole({ onAgentUpdated, onOpenSpoPlan }: Props) {
             </div>
           )}
         </div>
-      </div>
+      </details>
 
-      {/* 3. Метрики */}
-      <div className="panel block">
-        <div className="line" style={{ width: '100%', flexWrap: 'wrap' }}>
-          <div><h2 className="small-heading">Метрики на 25 профилях</h2></div>
+      <details name="demo-tools">
+        <summary>Метрики на 25 профилях</summary>
+        <div className="stack">
+        <div className="line">
           <button className="btn auto" disabled={!adminKey || busy !== null} onClick={runBench}>
             {busy === 'bench' ? 'Считаем…' : 'Запустить'}
           </button>
@@ -148,10 +152,11 @@ export function DemoConsole({ onAgentUpdated, onOpenSpoPlan }: Props) {
             </details>
           </>
         )}
-      </div>
+        </div>
+      </details>
 
       {status && status.snapshots.length > 0 && (
-        <details className="block">
+        <details name="demo-tools">
           <summary><span>Журнал проверок ({status.snapshots.length})</span><span className="plus">+</span></summary>
           <div className="scroll">
             <table className="table">
@@ -170,6 +175,6 @@ export function DemoConsole({ onAgentUpdated, onOpenSpoPlan }: Props) {
           </div>
         </details>
       )}
-    </div>
+    </section>
   );
 }

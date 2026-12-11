@@ -1,6 +1,6 @@
 import type {
-  CatalogMeta, QuizResult, ProfileData, EvaluationResult, PlanData,
-  AchievementItem, SyntheticStatus, AgentRunResult, BenchmarkResult, UserInfo, DirectoryKind, DirectoryResult, SourceConditions, CityCoverage
+  CatalogMeta, QuizResult, ProfileData, EvaluationResult, PlanData, PlanHistoryItem, RussianCityItem,
+  AchievementItem, SyntheticStatus, AgentRunResult, BenchmarkResult, UserInfo, DirectoryKind, DirectoryResult, SourceConditions, CityCoverage,
 } from './types';
 
 export const SESSION_EXPIRED = 'tn-session-expired';
@@ -8,7 +8,7 @@ export const SESSION_EXPIRED = 'tn-session-expired';
 type RequestOptions = RequestInit & { timeoutMs?: number };
 
 export async function request<T>(url: string, options: RequestOptions = {}): Promise<T> {
-  const { timeoutMs = 20_000, signal, ...init } = options;
+  const { timeoutMs = 30_000, signal, ...init } = options;
   const timeout = AbortSignal.timeout(timeoutMs);
   const headers = new Headers(init.headers);
   headers.set('X-TN-Browser', '1');
@@ -24,20 +24,46 @@ export async function request<T>(url: string, options: RequestOptions = {}): Pro
         window.dispatchEvent(new Event(SESSION_EXPIRED));
       }
       throw new Error(typeof error.detail === 'string' ? error.detail : response.status === 422
-        ? 'Проверь заполнение полей.' : 'Сервис временно недоступен. Попробуй ещё раз.');
+        ? 'Проверьте заполнение полей.' : 'Сервис временно недоступен. Попробуйте ещё раз.');
     }
     return await response.json() as T;
   } catch (error) {
-    if (timeout.aborted && !signal?.aborted) throw new Error('Сервис долго не отвечает. Попробуй ещё раз.', { cause: error });
+    if (timeout.aborted && !signal?.aborted) {
+      throw new Error('Сервис долго не отвечает. Попробуйте ещё раз.', { cause: error });
+    }
+    if (error instanceof TypeError || (error instanceof Error && /failed to fetch|load failed|networkerror/i.test(error.message))) {
+      throw new Error('Не удалось связаться с сервером. Проверьте подключение к интернету и попробуйте ещё раз.', { cause: error });
+    }
     throw error;
   }
 }
 
+export interface QuizEvaluatePayload {
+  answers?: number[];
+  selected_interests?: string[];
+  selected_options?: string[];
+  role: string;
+  use_llm?: boolean;
+}
+
+let cachedCitiesPromise: Promise<{ cities: RussianCityItem[]; total: number; regions_count: number }> | null = null;
+
 export const api = {
   getSession: (signal?: AbortSignal) => request<{ user: UserInfo | null; profiles: ProfileData[]; is_example: boolean }>('/api/session', { signal }),
 
-  searchDirectory: (kind: DirectoryKind, q: string, region: string, page: number, signal: AbortSignal) =>
-    request<DirectoryResult>(`/api/catalog/search?${new URLSearchParams({ kind, q, region, page: String(page) })}`, { signal }),
+  listCities: () => {
+    if (!cachedCitiesPromise) {
+      cachedCitiesPromise = request<{ cities: RussianCityItem[]; total: number; regions_count: number }>('/api/catalog/cities')
+        .catch((err) => {
+          cachedCitiesPromise = null;
+          throw err;
+        });
+    }
+    return cachedCitiesPromise;
+  },
+
+  searchDirectory: (kind: DirectoryKind, q: string, region: string, page: number, signal: AbortSignal, city = '') =>
+    request<DirectoryResult>(`/api/catalog/search?${new URLSearchParams({ kind, q, region, city, page: String(page) })}`, { signal }),
 
   getCityCoverage: (region: string, signal: AbortSignal) =>
     request<{ cities: CityCoverage[] }>(`/api/catalog/coverage?${new URLSearchParams({ region })}`, { signal }),
@@ -47,10 +73,10 @@ export const api = {
 
   getMeta: () => request<CatalogMeta>('/api/catalog/meta'),
 
-  evaluateQuiz: (answers: number[], role: string, use_llm = false) =>
+  evaluateQuiz: (payload: QuizEvaluatePayload) =>
     request<QuizResult>('/api/quiz/evaluate', {
       method: 'POST',
-      body: JSON.stringify({ answers, role, use_llm }),
+      body: JSON.stringify(payload),
     }),
 
   loadPreset: (key: 'spo_combo' | 'school_it' | 'parent_view') =>
@@ -75,12 +101,25 @@ export const api = {
       body: JSON.stringify({ email, password }),
     }),
 
+  updateAccount: (payload: { display_name?: string; role?: 'school' | 'spo' | 'parent' }) =>
+    request<{ user: UserInfo; profiles?: ProfileData[] }>('/api/auth/me', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
   logout: (exampleOnly = false) => request<{ status: string }>(
     `/api/auth/logout?example_only=${exampleOnly}`, { method: 'POST' },
   ),
 
   upsertProfile: (profile: ProfileData) =>
-    request<{ profile: ProfileData; evaluation: EvaluationResult }>('/api/profiles', {
+    request<{
+      profile: ProfileData;
+      profiles?: ProfileData[];
+      evaluation: EvaluationResult;
+      plan?: PlanData | null;
+      plan_history?: PlanHistoryItem[];
+      achievements?: AchievementItem[];
+    }>('/api/profiles', {
       method: 'POST',
       body: JSON.stringify(profile),
     }),
@@ -97,8 +136,27 @@ export const api = {
       profile: ProfileData;
       evaluation: EvaluationResult;
       plan: PlanData | null;
+      plan_history?: PlanHistoryItem[];
       achievements: AchievementItem[];
     }>(`/api/profiles/${profileId}`, { signal }),
+
+  archivePlan: (profileId: number) =>
+    request<{
+      profile: ProfileData;
+      evaluation: EvaluationResult;
+      plan: PlanData | null;
+      plan_history: PlanHistoryItem[];
+      achievements: AchievementItem[];
+    }>(`/api/profiles/${profileId}/archive-plan`, { method: 'POST' }),
+
+  restorePlan: (planId: number) =>
+    request<{
+      profile: ProfileData;
+      evaluation: EvaluationResult;
+      plan: PlanData;
+      plan_history: PlanHistoryItem[];
+      achievements: AchievementItem[];
+    }>(`/api/plans/${planId}/restore`, { method: 'POST' }),
 
   evaluatePrograms: (profile: ProfileData) =>
     request<EvaluationResult>('/api/programs/evaluate', {
@@ -106,8 +164,8 @@ export const api = {
       body: JSON.stringify(profile),
     }),
 
-  buildPlan: (payload: { profile_id?: number; profile?: ProfileData; program_ids: number[]; trigger_reason?: string }) =>
-    request<{ profile: ProfileData; plan: PlanData }>('/api/plans/build', {
+  buildPlan: (payload: { profile_id?: number; profile?: ProfileData; program_ids: number[]; directory_ids?: string[]; trigger_reason?: string }) =>
+    request<{ profile: ProfileData; plan: PlanData; plan_history?: PlanHistoryItem[] }>('/api/plans/build', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),

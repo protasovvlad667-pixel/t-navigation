@@ -26,54 +26,59 @@ export function monitorText(monitor: SourceMonitor) {
 }
 
 const ISSUE_LABELS: Record<string, string> = {
-  timeout: 'Источник не ответил вовремя',
-  network: 'Не удалось подключиться',
-  certificate: 'Ошибка сертификата сайта',
-  restricted: 'Сайт ограничивает автоматические запросы',
-  robots_denied: 'Автоматическая проверка закрыта в robots.txt',
-  robots_unreachable: 'Не удалось проверить правила доступа сайта',
-  address: 'Адрес не отвечает или ведёт за пределы источника',
-  not_found: 'Старая ссылка больше недоступна',
-  http_error: 'Сервер источника вернул ошибку',
-  format: 'Страница опубликована в неподдерживаемом формате',
-  size: 'Документ превышает размер для автоматической обработки',
-  reference_redirect: 'Страница реестра перенаправляет на другой раздел',
+  timeout: 'Сайт не ответил вовремя',
+  network: 'Не удалось открыть сайт',
+  certificate: 'Не удалось проверить соединение с сайтом',
+  restricted: 'Сайт ограничивает автоматическую проверку',
+  robots_denied: 'Автоматическая проверка на сайте закрыта',
+  robots_unreachable: 'Не удалось проверить доступ к сайту',
+  address: 'Адрес не отвечает',
+  not_found: 'Страница больше не доступна',
+  http_error: 'Сайт вернул ошибку',
+  format: 'Неподдерживаемый формат страницы',
+  size: 'Слишком большой документ для автоматического разбора',
+  reference_redirect: 'Страница перенаправляет на другой раздел',
 };
 
-function Conditions({ data }: { data: SourceConditions }) {
+function Conditions({ data, kind }: { data: SourceConditions; kind?: 'university' | 'college' }) {
+  const minYear = new Date().getFullYear();
   const years = [...new Set(
-    [...data.facts, ...data.programs, ...data.documents].map((row) => row.year).filter((value) => value !== null),
-  )].sort((a, b) => b! - a!);
+    [...data.facts, ...data.programs, ...data.documents]
+      .map((row) => row.year)
+      .filter((value): value is number => value !== null && value >= minYear),
+  )].sort((a, b) => b - a);
   const [year, setYear] = useState(years[0] ? String(years[0]) : '');
   const [programQuery, setProgramQuery] = useState('');
   const [showPrograms, setShowPrograms] = useState(false);
-  const facts = data.facts.filter((row) => !year || row.year === Number(year));
+  const isCurrent = (y: number | null) => y === null || y >= minYear;
+  const facts = data.facts.filter((row) => isCurrent(row.year) && (!year || row.year === Number(year)));
   const programs = data.programs.filter((row) =>
+    isCurrent(row.year) &&
     (!year || row.year === Number(year)) &&
     `${row.code} ${row.title}`.toLowerCase().includes(programQuery.trim().toLowerCase()),
   );
-  const documents = data.documents.filter((row) => !year || row.year === Number(year));
-  const campaign = new Date();
-  const nextIntake = campaign.getFullYear() + (campaign.getMonth() >= 8 ? 1 : 0);
+  const documents = data.documents.filter((row) => isCurrent(row.year) && (!year || row.year === Number(year)));
 
   return (
     <div className="condition-content">
       <p className="meta">
         {monitorText(data.monitor)}
-        {data.monitor.attempted_at && <> · последняя попытка {fmtDate(data.monitor.attempted_at)}</>}
+        {data.monitor.attempted_at && <> · последняя проверка {fmtDate(data.monitor.attempted_at)}</>}
       </p>
       {years.length > 0 && (
         <label className="condition-year">
-          Год кампании в источнике
+          Актуальный год кампании
           <select value={year} onChange={(event) => { setYear(event.target.value); setShowPrograms(false); }}>
-            <option value="">Все опубликованные годы</option>
-            {years.map((value) => <option key={value} value={value!}>{value}</option>)}
+            <option value="">Все актуальные годы</option>
+            {years.map((value) => <option key={value} value={value}>{value}</option>)}
           </select>
         </label>
       )}
-      {years.length > 0 && years[0]! < nextIntake && <p className="note">Последняя найденная кампания — {years[0]}.</p>}
       {facts.length === 0 && programs.length === 0 && documents.length === 0 && (
-        <p className="note">Сроки и требования можно уточнить на странице источника.</p>
+        <p className="note">
+          Актуальные требования к поступлению {kind === 'college' ? 'в колледж' : kind === 'university' ? 'в вуз' : ''} можно уточнить{' '}
+          <ExternalLink href={data.url}>по ссылке на официальном сайте ↗</ExternalLink>
+        </p>
       )}
       {FACTS.map(([key, title]) => {
         const list = facts.filter((row) => row.kind === key);
@@ -157,7 +162,7 @@ function Conditions({ data }: { data: SourceConditions }) {
   );
 }
 
-export function AdmissionConditions({ sourceId }: { sourceId: string }) {
+export function AdmissionConditions({ sourceId, kind }: { sourceId: string; kind?: 'university' | 'college' }) {
   const [open, setOpen] = useState(false);
   const [data, setData] = useState<SourceConditions | null>(null);
   const [error, setError] = useState(false);
@@ -175,9 +180,9 @@ export function AdmissionConditions({ sourceId }: { sourceId: string }) {
 
   return (
     <details className="condition-panel" onToggle={(event) => setOpen(event.currentTarget.open)}>
-      <summary>Условия и изменения</summary>
+      <summary>Условия приёма и изменения</summary>
       {error && <p role="alert">Условия не загрузились. <button className="link" onClick={() => setRetry(retry + 1)}>Повторить</button></p>}
-      {data ? <Conditions data={data} /> : open && !error && <p role="status">Загружаем условия…</p>}
+      {data ? <Conditions data={data} kind={kind} /> : open && !error && <p role="status">Загружаем актуальные условия…</p>}
     </details>
   );
 }

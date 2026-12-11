@@ -2,8 +2,11 @@ export interface IndustryItem {
   id: number;
   icon: string;
   name: string;
+  category?: string;
+  description?: string;
   jobs: string[];
   task: string;
+  has_deep_programs?: boolean;
 }
 
 export interface QuizQuestion {
@@ -11,6 +14,40 @@ export interface QuizQuestion {
   image: string;
   question: string;
   options: string[];
+}
+
+export interface QuizInterestOption {
+  id: string;
+  label: string;
+  industries: Record<number, number>;
+  focus: string;
+}
+
+export interface QuizInterestItem {
+  id: string;
+  title: string;
+  hint: string;
+  industries: number[];
+  options: {
+    task: QuizInterestOption[];
+    role: QuizInterestOption[];
+    result: QuizInterestOption[];
+  };
+}
+
+export interface VuzAdmissionTrackItem {
+  id: string;
+  title: string;
+  short_title: string;
+  description: string;
+  roles: string[];
+  badge: string;
+}
+
+export interface SkillCatalogItem {
+  name: string;
+  category: string;
+  industries: number[];
 }
 
 export interface FgosItem {
@@ -27,12 +64,65 @@ export interface TopicMeta {
   hours: number;
 }
 
+export interface RussianCityItem {
+  name: string;
+  region: string;
+  universities: number;
+  colleges: number;
+  internships: number;
+  total: number;
+}
+
+export interface CityDirectoryEduItem {
+  id: string;
+  short_title?: string;
+  title: string;
+  city: string;
+  region: string;
+  website?: string | null;
+  source_url: string;
+  matches_industry?: boolean;
+  in_region_fallback?: boolean;
+  is_college_at_vuz?: boolean;
+}
+
+export interface CityDirectoryInternshipItem {
+  id: string;
+  title: string;
+  institution: string;
+  region: string;
+  salary?: string;
+  format?: string;
+  source_url: string;
+  matches_industry?: boolean;
+}
+
+export interface CityDirectorySummary {
+  city: string;
+  region: string;
+  universities_count: number;
+  colleges_count: number;
+  internships_count: number;
+  universities_scope?: 'city' | 'region';
+  colleges_scope?: 'city' | 'region';
+  universities: CityDirectoryEduItem[];
+  colleges: CityDirectoryEduItem[];
+  internships: CityDirectoryInternshipItem[];
+}
+
 export interface CatalogMeta {
   demo_enabled: boolean;
+  llm_available?: boolean;
   industries: IndustryItem[];
   quiz_questions: QuizQuestion[];
+  quiz_interests: QuizInterestItem[];
+  vuz_admission_tracks: VuzAdmissionTrackItem[];
+  ege_subjects?: string[];
+  industry_ege_subjects?: Record<string, string[]>;
+  skills_catalog: SkillCatalogItem[];
   fgos_specialties: FgosItem[];
   cities: string[];
+  cities_total?: number;
   topics: TopicMeta[];
 }
 
@@ -46,6 +136,7 @@ export interface QuizResult {
     industry_id: number;
     name: string;
     icon: string;
+    description?: string;
     jobs: string[];
     micro_task: string;
     has_deep_programs: boolean;
@@ -71,9 +162,16 @@ export interface ProfileData {
   industry: string;
   target_profession?: string | null;
   goal_mode: 'college' | 'vuz' | 'internship' | 'combo' | string;
+  vuz_admission_track?: string | null;
   city: string;
+  relocation_pref?: 'home' | 'relocate' | 'online';
+  needs_dorm?: boolean;
   format_pref: string;
   gpa: number | null;
+  ege_subjects?: string[];
+  mock_ege_score?: number | null;
+  paid_internship_only?: boolean;
+  has_resume?: boolean;
   budget_rub: number;
   hours_per_week: number;
   target_year: number;
@@ -145,6 +243,7 @@ export interface EvaluationResult {
     saved_percent: number;
   };
   verified_bonus_points: number;
+  city_directory?: CityDirectorySummary | null;
 }
 
 export interface PlanStepItem {
@@ -210,6 +309,20 @@ export interface PlanData {
   shared_topics: SharedTopicItem[];
   updated_at: string | null;
   steps: PlanStepItem[];
+}
+
+export interface PlanHistoryItem {
+  id: number;
+  archived_at: string | null;
+  done_count: number;
+  total_steps: number;
+  programs: {
+    id: number;
+    institution: string;
+    title: string;
+    city: string;
+    type: string;
+  }[];
 }
 
 export interface AchievementItem {
@@ -288,6 +401,7 @@ export interface DirectoryEntry {
   id: string;
   kind: DirectoryKind;
   title: string;
+  short_title?: string;
   institution?: string;
   city: string;
   region: string;

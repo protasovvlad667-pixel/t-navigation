@@ -1,34 +1,75 @@
 import { useEffect, useState } from 'react';
 import { ExternalLink } from './ExternalLink';
 import { api } from '../api';
-import { AdmissionConditions, CitySourceList, monitorText } from './AdmissionConditions';
-import { fmtDate, sourceLabel, TYPE_LABEL } from '../format';
-import type { CityCoverage, DirectoryKind, DirectoryResult } from '../types';
+import { AdmissionConditions } from './AdmissionConditions';
+import { CityPicker } from './CityPicker';
+import { fmtDate, TYPE_LABEL } from '../format';
+import type { DirectoryEntry, DirectoryKind, DirectoryResult } from '../types';
+
+interface Props {
+  onBuildPlanForItem?: (item: DirectoryEntry) => Promise<void>;
+}
 
 const TABS: [DirectoryKind, string][] = [
-  ['university', 'Вузы'], ['college', 'Колледжи'], ['internship', 'Стажировки'], ['program', 'Программы для плана'],
+  ['university', 'Вузы'],
+  ['college', 'Колледжи'],
+  ['internship', 'Стажировки'],
 ];
 
-export function NationalCatalog() {
-  const [kind, setKind] = useState<DirectoryKind>('university');
-  const [query, setQuery] = useState('');
-  const [region, setRegion] = useState(() => new URLSearchParams(window.location.search).get('region') ?? 'Москва');
-  const [coverage, setCoverage] = useState<CityCoverage[]>([]);
+const VALID_KINDS = new Set<DirectoryKind>(['university', 'college', 'internship']);
+
+function readInitialKind(): DirectoryKind {
+  const param = new URLSearchParams(window.location.search).get('kind') as DirectoryKind | null;
+  return param && VALID_KINDS.has(param) ? param : 'university';
+}
+
+function pluralCount(n: number, kind: DirectoryKind): string {
+  const mod100 = n % 100;
+  const mod10 = n % 10;
+  const forms: Record<string, [string, string, string]> = {
+    university: ['вуз', 'вуза', 'вузов'],
+    college: ['колледж', 'колледжа', 'колледжей'],
+    internship: ['стажировка', 'стажировки', 'стажировок'],
+    program: ['программа', 'программы', 'программ'],
+  };
+  const [one, few, many] = forms[kind] ?? forms.university;
+  const word = mod100 >= 11 && mod100 <= 14 ? many : mod10 === 1 ? one : mod10 >= 2 && mod10 <= 4 ? few : many;
+  return `${n.toLocaleString('ru-RU')} ${word}`;
+}
+
+export function NationalCatalog({ onBuildPlanForItem }: Props) {
+  const [kind, setKind] = useState<DirectoryKind>(() => readInitialKind());
+  const [query, setQuery] = useState(() => new URLSearchParams(window.location.search).get('q') ?? '');
+  const [city, setCity] = useState(() => new URLSearchParams(window.location.search).get('city') ?? '');
+  const [region, setRegion] = useState(() => new URLSearchParams(window.location.search).get('region') ?? '');
   const [page, setPage] = useState(1);
-  const [knownRegions, setKnownRegions] = useState<string[]>([]);
   const [result, setResult] = useState<DirectoryResult | null>(null);
   const [busy, setBusy] = useState(true);
+  const [buildingId, setBuildingId] = useState<string | null>(null);
   const [error, setError] = useState('');
   const [retry, setRetry] = useState(0);
 
+  const syncUrlParams = (next: { kind?: DirectoryKind; city?: string; region?: string }) => {
+    const url = new URL(window.location.href);
+    const nextKind = next.kind ?? kind;
+    const nextCity = next.city ?? city;
+    const nextRegion = next.region ?? region;
+    if (nextKind && nextKind !== 'university') url.searchParams.set('kind', nextKind);
+    else url.searchParams.delete('kind');
+    if (nextCity) url.searchParams.set('city', nextCity);
+    else url.searchParams.delete('city');
+    if (nextRegion) url.searchParams.set('region', nextRegion);
+    else url.searchParams.delete('region');
+    window.history.replaceState(window.history.state, '', url);
+  };
+
   useEffect(() => {
     const controller = new AbortController();
-    const searchRegion = kind === 'program' ? '' : region;
+    const searchCity = city.trim();
     const timer = window.setTimeout(() => {
-      api.searchDirectory(kind, query, searchRegion, page, controller.signal).then((response) => {
+      api.searchDirectory(kind, query, region, page, controller.signal, searchCity).then((response) => {
         if (controller.signal.aborted) return;
         setResult(response);
-        if (response.regions.length) setKnownRegions(response.regions);
         setError('');
       }).catch((err) => {
         if (!controller.signal.aborted) setError((err as Error).message);
@@ -37,22 +78,7 @@ export function NationalCatalog() {
       });
     }, query ? 180 : 0);
     return () => { window.clearTimeout(timer); controller.abort(); };
-  }, [kind, query, region, page, retry]);
-
-  useEffect(() => {
-    if (!['', 'Москва', 'Санкт-Петербург'].includes(region)) {
-      setCoverage([]);
-      return;
-    }
-    const controller = new AbortController();
-    setCoverage([]);
-    const update = () => api.getCityCoverage(region, controller.signal).then((response) => {
-      if (!controller.signal.aborted) setCoverage(response.cities);
-    }).catch(() => undefined);
-    void update();
-    const timer = window.setInterval(update, 60000);
-    return () => { controller.abort(); window.clearInterval(timer); };
-  }, [region]);
+  }, [kind, query, region, city, page, retry]);
 
   const beginSearch = () => {
     setBusy(true);
@@ -60,18 +86,27 @@ export function NationalCatalog() {
     setError('');
   };
 
-  const changeRegion = (value: string) => {
+  const changeCity = (nextCity: string, matchedRegion?: string) => {
     beginSearch();
-    setRegion(value);
+    setCity(nextCity);
+    const nextRegion = nextCity ? (matchedRegion ?? '') : '';
+    setRegion(nextRegion);
     setPage(1);
-    const url = new URL(window.location.href);
-    url.searchParams.set('region', value);
-    window.history.replaceState(window.history.state, '', url);
+    syncUrlParams({ city: nextCity, region: nextRegion });
   };
-  const registry = coverage.find((city) => city.region === region);
-  const portals = coverage.flatMap((city) => city.portals);
-  const careers = [...new Map(coverage.flatMap((city) => city.career).map((source) => [source.id, source])).values()];
-  const regions = [...new Set(['Москва', 'Санкт-Петербург', ...knownRegions, ...(region ? [region] : [])])];
+
+  const handleBuildPlan = async (item: DirectoryEntry) => {
+    if (!onBuildPlanForItem || buildingId) return;
+    setBuildingId(item.id);
+    setError('');
+    try {
+      await onBuildPlanForItem(item);
+    } catch (err) {
+      setError((err as Error).message);
+    } finally {
+      setBuildingId(null);
+    }
+  };
 
   const pages = result ? Math.max(1, Math.ceil(result.total / result.page_size)) : 1;
   const education = kind === 'university' || kind === 'college';
@@ -84,106 +119,149 @@ export function NationalCatalog() {
   };
 
   return (
-    <section className="directory">
-      <h1>Каталог по России</h1>
+    <section className="directory focused-page">
+      <h1>Каталог</h1>
+      <p className="desc">
+        Вузы, колледжи и стажировки по всей России — выберите любой город, найдите нужную организацию и сразу соберите по ней план.
+      </p>
       <div className="tabs" role="group" aria-label="Разделы каталога">
         {TABS.map(([key, title]) => (
-          <button key={key} aria-pressed={kind === key} className={kind === key ? 'active' : ''} onClick={() => {
-            if (kind === key) return;
-            beginSearch();
-            setKind(key);
-            setQuery('');
-            setPage(1);
-          }}>{title}</button>
+          <button
+            key={key}
+            type="button"
+            aria-pressed={kind === key}
+            className={kind === key ? 'active' : ''}
+            onClick={() => {
+              if (kind === key) return;
+              beginSearch();
+              setKind(key);
+              setQuery('');
+              setPage(1);
+              syncUrlParams({ kind: key });
+            }}
+          >
+            {title}
+          </button>
         ))}
       </div>
-      <div className="directory-filters">
+
+      <div className="stack" style={{ gap: 12 }}>
+        <CityPicker
+          label="Город"
+          value={city}
+          onChange={changeCity}
+          placeholder="Вся Россия — введите город или область (например, Казань, Краснодар, Орёл)…"
+          allowAll
+          showQuickChips
+          showStats={false}
+        />
+
         <label>
-          Поиск
-          <input type="search" value={query} maxLength={160} placeholder={education ? 'Название или код специальности' : 'Название, город или регион'}
-            onChange={(event) => { beginSearch(); setQuery(event.target.value); setPage(1); }} />
+          {education ? 'Поиск вуза, колледжа или специальности' : 'Поиск компании, роли или направления'}
+          <input
+            type="search"
+            value={query}
+            maxLength={160}
+            placeholder={education ? 'Например, МГТУ, КФУ или программирование' : 'Например, Т-Банк, тестировщик, аналитик'}
+            onChange={(event) => { beginSearch(); setQuery(event.target.value); setPage(1); }}
+          />
         </label>
-        {kind !== 'program' && (
-          <label>
-            Регион
-            <select aria-label="Регион" value={region} onChange={(event) => changeRegion(event.target.value)}>
-              <option value="">Все регионы</option>
-              {regions.map((name) => <option key={name}>{name}</option>)}
-            </select>
-          </label>
-        )}
       </div>
-      {education && registry && (
-        <details className="coverage-panel">
-          <summary>Мониторинг в городе <span className="meta">{registry.checked_count} из {registry.sites_count} сайтов</span></summary>
-          <p className="note">{registry.education_count} организаций и филиалов · условия или документы найдены у {registry.observed_count} · недоступно {registry.unavailable_count}
-          {!!registry.reference_count && <> · открыта карточка в реестре у {registry.reference_count}</>}.</p>
-          {portals.length > 0 && <CitySourceList items={portals} />}
-        </details>
-      )}
+
       <div className="directory-meta" role="status" id="directory-results" tabIndex={-1}>
         {busy ? 'Ищем…' : result && !error ? (
-          <>{result.total.toLocaleString('ru-RU')} записей
-            {result.year && <> · Выпуск мониторинга за {result.year} год</>}
-            {result.synced_at && <> · Обновлено {fmtDate(result.synced_at)}</>}
+          <>
+            {pluralCount(result.total, kind)}
+            {city && <> · г. {city}</>}
+            {!city && region && <> · {region}</>}
           </>
         ) : null}
       </div>
-      {error && <div className="stack"><p role="alert">{error}</p><button className="ghost" onClick={() => { beginSearch(); setRetry(retry + 1); }}>Повторить</button></div>}
-      {kind === 'internship' && result?.sync_state === 'unavailable' && (
-        <p className="alert">«Работа России» не обновилась.
-          {empty && ' По этому запросу нет доступных объявлений.'}
-        </p>
+
+      {error && (
+        <div className="stack">
+          <p role="alert">{error}</p>
+          <button type="button" className="ghost" onClick={() => { beginSearch(); setRetry(retry + 1); }}>Повторить</button>
+        </div>
       )}
-      {kind === 'internship' && result?.sync_state === 'partial' && <p className="alert">Выгрузка «Работы России» получена частично.</p>}
-      {kind === 'internship' && result?.sync_state === 'pending' && <p className="note">Первая синхронизация ещё идёт.</p>}
-      {kind === 'program' && <p className="section-note">Подборка для планирования. Условия кампании подтверждает организатор.</p>}
-      {empty && !error && (kind !== 'internship' || result.sync_state === 'updated') && (
-        <p className="note">Записей по этим условиям нет. Попробуй изменить запрос или регион.</p>
+      {kind === 'internship' && result?.sync_state === 'unavailable' && empty && (
+        <p className="note">Стажировки временно не загрузились — попробуйте обновить чуть позже.</p>
       )}
-      {!error && <ul className="directory-list" aria-busy={busy}>
-        {result?.items.map((item) => (
-          <li key={item.id}>
-            <div className="stack">
-              <strong>{item.title}</strong>
-              <span className="meta">
-                {[item.institution, item.city, item.region, item.type && TYPE_LABEL[item.type], item.salary].filter(Boolean).join(' · ')}
-              </span>
-              {item.source_state && <span className="meta">{sourceLabel(item)}</span>}
-              {item.monitor && <span className="meta">{monitorText(item.monitor)}</span>}
-              {education && item.monitor && item.monitor.state !== 'no_site' && <AdmissionConditions sourceId={item.id} />}
-              {item.valid_until && <span className="meta">Приём заявок до {fmtDate(item.valid_until)}</span>}
-              {item.eligibility && <span className="meta">{item.eligibility}</span>}
-              {item.publisher && item.publisher !== item.institution && <span className="meta">{item.publisher}</span>}
-              {item.program_scope && <span className="meta">Набор открыт по программе · город уточняй в заявке</span>}
-              {item.from_employer && !item.program_scope && !item.valid_until && <span className="meta">Срок отклика уточняй на сайте работодателя</span>}
-              {item.modified_at && <span className="meta">Обновлено работодателем {fmtDate(item.modified_at)}</span>}
-            </div>
-            <div className="directory-links">
-              <ExternalLink href={item.source_url} aria-label={`Источник — ${item.title}`}>Источник ↗</ExternalLink>
-              {item.website && <ExternalLink href={item.website} aria-label={`Сайт организации — ${item.title}`}>Сайт ↗</ExternalLink>}
-            </div>
-          </li>
-        ))}
-      </ul>}
+      {empty && !error && (kind !== 'internship' || result.sync_state !== 'unavailable') && (
+        <p className="note">По вашему запросу ничего не нашлось. Попробуйте другое слово или выберите «Вся Россия».</p>
+      )}
+      {!error && (
+        <ul className="directory-list" aria-busy={busy}>
+          {result?.items.map((item) => {
+            const displayTitle = item.short_title || item.title;
+            const officialLink = item.website || item.source_url;
+            const isBuilding = buildingId === item.id;
+            return (
+              <li key={item.id}>
+                <div className="stack" style={{ gap: 6 }}>
+                  <div className="line" style={{ alignItems: 'flex-start', gap: 12, flexWrap: 'wrap' }}>
+                    <div className="stack" style={{ gap: 2, flex: 1, minWidth: 200 }}>
+                      <strong>{displayTitle}</strong>
+                      <span className="meta">
+                        {[...new Set([item.institution, item.city, item.region, item.type && TYPE_LABEL[item.type], item.salary].filter(Boolean))].join(' · ')}
+                      </span>
+                    </div>
+                    {onBuildPlanForItem && (
+                      <button
+                        type="button"
+                        className="small"
+                        disabled={Boolean(buildingId)}
+                        aria-label={`В план — ${displayTitle}`}
+                        onClick={() => handleBuildPlan(item)}
+                      >
+                        {isBuilding ? 'Собираем…' : 'В план →'}
+                      </button>
+                    )}
+                  </div>
+                  <details className="bare directory-entry-details">
+                    <summary>Подробнее<span className="visually-hidden"> о {displayTitle}</span></summary>
+                    <div className="stack" style={{ gap: 8 }}>
+                      {item.short_title && item.title !== item.short_title && (
+                        <span className="meta">{item.title}</span>
+                      )}
+                      {education && officialLink && (
+                        <p className="meta">
+                          Актуальные правила приёма, сроки и специальности уточняйте на{' '}
+                          <ExternalLink href={officialLink}>официальном сайте ↗</ExternalLink>.
+                        </p>
+                      )}
+                      {education && item.monitor && item.monitor.state === 'conditions' && (
+                        <AdmissionConditions sourceId={item.id} kind={kind} />
+                      )}
+                      {item.valid_until && <span className="meta">Приём заявок до {fmtDate(item.valid_until)}</span>}
+                      {item.eligibility && <span className="meta">{item.eligibility}</span>}
+                      {item.program_scope && <span className="meta">Набор открыт по программе — город уточняйте в заявке</span>}
+                      <div className="directory-links">
+                        {officialLink && (
+                          <ExternalLink href={officialLink} aria-label={`Официальный сайт — ${displayTitle}`}>
+                            {education ? 'Официальный сайт ↗' : 'Открыть вакансию ↗'}
+                          </ExternalLink>
+                        )}
+                      </div>
+                    </div>
+                  </details>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+      )}
       {pages > 1 && !error && (
         <nav className="pagination" aria-label="Страницы каталога">
-          <button className="ghost" disabled={busy || page === 1} onClick={() => changePage(page - 1)}>Назад</button>
+          <button type="button" className="ghost" disabled={busy || page === 1} onClick={() => changePage(page - 1)}>Назад</button>
           <span className="meta">Страница {page} из {pages}</span>
-          <button className="ghost" disabled={busy || page === pages} onClick={() => changePage(page + 1)}>Дальше</button>
+          <button type="button" className="ghost" disabled={busy || page === pages} onClick={() => changePage(page + 1)}>Дальше</button>
         </nav>
-      )}
-      {kind === 'internship' && careers.length > 0 && (
-        <section className="block directory-careers">
-          <h2>Карьерные источники</h2>
-          <CitySourceList items={careers} />
-        </section>
       )}
       {result && (
         <p className="note directory-attribution">
-          {education && 'Справочник организаций. Параметры приёма публикует приёмная комиссия. '}
+          {education ? 'Данные реестра: ' : 'Источник: '}
           {result.source_url ? <ExternalLink href={result.source_url}>{result.source} ↗</ExternalLink> : result.source}
-          {education && ' · CC BY 4.0'}
         </p>
       )}
     </section>

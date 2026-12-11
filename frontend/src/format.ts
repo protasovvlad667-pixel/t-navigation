@@ -18,8 +18,8 @@ export const fmtRub = (v: number) => (v === 0 ? 'Бесплатно' : `${v.toLo
 
 export const TYPE_LABEL: Record<string, string> = {
   college: 'Колледж',
-  vuz_vi: 'Вуз после СПО',
-  vuz_ege: 'Вуз по ЕГЭ',
+  vuz_vi: 'Вуз (внутренние экзамены после колледжа)',
+  vuz_ege: 'Вуз (ЕГЭ или олимпиады)',
   internship: 'Стажировка',
   course: 'Курс',
   olympiad: 'Олимпиада',
@@ -40,7 +40,7 @@ export const parseChanges = (message?: string | null): string[] => {
 export const chanceLevel = (text: string): 'ok' | 'warn' | 'bad' => {
   const t = text.toLowerCase();
   if (t.includes('низк')) return 'bad';
-  if (t.includes('высок') && !t.includes('конкурс')) return 'ok';
+  if (t.includes('высок')) return 'ok';
   return 'warn';
 };
 

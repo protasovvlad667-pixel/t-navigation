@@ -1,4 +1,4 @@
-import { Component, type ReactNode } from 'react';
+import { Component, type ErrorInfo, type ReactNode } from 'react';
 
 export class ErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   state = { failed: false };
@@ -7,16 +7,20 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { failed: 
     return { failed: true };
   }
 
-  componentDidCatch() {
-    console.error('Ошибка отображения интерфейса Т-Навигации');
+  componentDidCatch(error: Error, info: ErrorInfo) {
+    console.error('Ошибка отображения интерфейса Т-Навигации:', error, info.componentStack);
   }
 
   render() {
     if (this.state.failed) {
       return (
-        <section className="panel" role="alert">
+        <section className="focused-page panel" role="alert">
           <h1>Не удалось открыть этот экран</h1>
-          <button className="btn auto" onClick={() => this.setState({ failed: false })}>Повторить</button>
+          <p className="meta">Попробуйте повторить загрузку или вернитесь на главную страницу.</p>
+          <div className="row">
+            <button type="button" className="btn auto" onClick={() => this.setState({ failed: false })}>Повторить</button>
+            <button type="button" className="ghost" onClick={() => { window.location.assign('/'); }}>На главную</button>
+          </div>
         </section>
       );
     }
