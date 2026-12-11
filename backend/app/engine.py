@@ -997,8 +997,8 @@ def _has_exact_word(text: str, word: str) -> bool:
     return bool(re.search(rf"(?<![0-9a-zа-яё]){re.escape(word)}(?![0-9a-zа-яё])", text))
 
 
-def infer_achievement_topics(title: str, kind: str = "olympiad", industry: Optional[str] = None) -> List[str]:
-    """Детерминированно определяет закрываемые темы плана по названию диплома или сертификата."""
+def _infer_achievement_topics_explicit(title: str, kind: str = "olympiad") -> List[str]:
+    """Детерминированный разбор только по явным ключевым словам и брендам олимпиад (без industry fallback)."""
     raw = (title or "").strip()
     text = raw.lower().replace("ё", "е")
     matched: List[str] = []
@@ -1022,17 +1022,20 @@ def infer_achievement_topics(title: str, kind: str = "olympiad", industry: Optio
                     matched.extend(slugs)
                     break
 
-    # Для олимпиады по техническому/математическому профилю добавляем практику олимпиадных задач
     if kind == "olympiad" and "olymp_practice" not in matched:
         if any(s in matched for s in ("informatics_oge_ege", "algorithms", "math_vi", "physics_engineering")):
             if len(matched) < 3:
                 matched.append("olymp_practice")
-        elif not matched and industry:
-            norm = normalize_industry(industry)
-            matched.extend(INDUSTRY_FALLBACK_TOPICS.get(norm, ["olymp_practice"]))
-    elif not matched and industry:
+    return matched[:3]
+
+
+def infer_achievement_topics(title: str, kind: str = "olympiad", industry: Optional[str] = None) -> List[str]:
+    """Детерминированно определяет закрываемые темы плана по названию диплома или сертификата."""
+    matched = _infer_achievement_topics_explicit(title, kind)
+    if not matched and industry:
         norm = normalize_industry(industry)
-        matched.extend(INDUSTRY_FALLBACK_TOPICS.get(norm, []))
+        default_slugs = ["olymp_practice"] if kind == "olympiad" else []
+        matched.extend(INDUSTRY_FALLBACK_TOPICS.get(norm, default_slugs))
     return matched[:3]
 
 
@@ -1042,16 +1045,47 @@ async def verify_achievement_ib(
     requested_topics: List[str],
     title: str = "",
     industry: Optional[str] = None,
+    user_name: str = "",
 ) -> dict:
     """
     Мини-контур ИБ-верификации достижений:
     - github: живая проверка публичного репозитория через GitHub API (существование, размер, языки)
     - olympiad: поддержка дипломов с кодом РСОШ/ГИР, ссылкой на протокол ИЛИ без кода (бумажный диплом);
+      темы определяются детерминированно + уточняются System One (Jev) на обезличенном названии;
       льгота БВИ/+баллы активируется только после официального подтверждения
     - certificate: поддержка ссылки/ID или добавления без кода в портфолио
     """
     proof = (proof_url_or_code or "").strip()
-    resolved_topics = list(requested_topics) if requested_topics else infer_achievement_topics(title, kind, industry)
+    jev_note = ""
+    if requested_topics:
+        resolved_topics = list(requested_topics)
+    else:
+        explicit_topics = _infer_achievement_topics_explicit(title, kind)
+        resolved_topics = infer_achievement_topics(title, kind, industry)
+        if kind in ("olympiad", "certificate") and (title or "").strip():
+            from .system_one import classify_achievement_with_jev
+
+            jev_res = await classify_achievement_with_jev(
+                title, kind=kind, industry=industry, user_name=user_name,
+            )
+            if jev_res and jev_res.get("topics"):
+                jev_topics = jev_res["topics"]
+                if not explicit_topics:
+                    # Словарь не узнал редкую формулировку — берём калиброванную классификацию Jev
+                    merged = list(jev_topics)
+                    if kind == "olympiad" and "olymp_practice" not in merged and len(merged) < 3:
+                        if any(s in merged for s in ("informatics_oge_ege", "algorithms", "math_vi", "physics_engineering")):
+                            merged.append("olymp_practice")
+                    resolved_topics = merged[:3]
+                else:
+                    # Канонический разбор приоритетен; Jev может добавить 1 смежную тему при высокой уверенности
+                    merged = list(explicit_topics)
+                    for slug in jev_topics:
+                        if slug not in merged and jev_res.get("primary_confidence", 0.0) >= 0.75 and len(merged) < 3:
+                            merged.append(slug)
+                    resolved_topics = merged[:3]
+                conf_pct = int(round((jev_res.get("primary_confidence") or 0.0) * 100))
+                jev_note = f" Темы уточнены моделью System One (Jev, уверенность {conf_pct}%)."
 
     if kind == "github":
         m = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", proof)
@@ -1133,7 +1167,10 @@ async def verify_achievement_ib(
         if re.match(r"^(RSOSH|GIR|VSOSH|OLYMP)-20[0-9]{2}-[0-9]{4,8}$", proof.upper()) or proof.lower().startswith(("http://", "https://")) or len(proof) >= 4:
             return {
                 "status": "pending",
-                "details": "Учтено в плане подготовки. Номер или ссылка сохранены — официальные льготы и дополнительные баллы при поступлении подтверждает приёмная комиссия вуза.",
+                "details": (
+                    "Учтено в плане подготовки. Номер или ссылка сохранены — официальные льготы и дополнительные баллы "
+                    "при поступлении подтверждает приёмная комиссия вуза." + jev_note
+                ),
                 "covered_topics": resolved_topics,
                 "bonus_points": 0,
             }
@@ -1141,7 +1178,10 @@ async def verify_achievement_ib(
         if not proof:
             return {
                 "status": "pending",
-                "details": "Учтено в плане подготовки. Официальные льготы и дополнительные баллы при поступлении подтверждает приёмная комиссия вуза по оригиналу диплома.",
+                "details": (
+                    "Учтено в плане подготовки. Официальные льготы и дополнительные баллы при поступлении "
+                    "подтверждает приёмная комиссия вуза по оригиналу диплома." + jev_note
+                ),
                 "covered_topics": resolved_topics,
                 "bonus_points": 0,
             }
@@ -1156,13 +1196,13 @@ async def verify_achievement_ib(
     if not proof:
         return {
             "status": "pending",
-            "details": "Сертификат учтён в плане подготовки. При подаче документов или отклике на стажировку приложите копию сертификата.",
+            "details": "Сертификат учтён в плане подготовки. При подаче документов или отклике на стажировку приложите копию сертификата." + jev_note,
             "covered_topics": resolved_topics,
             "bonus_points": 0,
         }
     return {
         "status": "pending" if len(proof) >= 4 else "rejected",
-        "details": "Сертификат учтён в плане подготовки. Номер или ссылка сохранены в вашем портфолио." if len(proof) >= 4 else "Номер слишком короткий. Укажите полную ссылку, номер сертификата или оставьте поле пустым.",
+        "details": ("Сертификат учтён в плане подготовки. Номер или ссылка сохранены в вашем портфолио." + jev_note) if len(proof) >= 4 else "Номер слишком короткий. Укажите полную ссылку, номер сертификата или оставьте поле пустым.",
         "covered_topics": resolved_topics if len(proof) >= 4 else [],
         "bonus_points": 0,
     }

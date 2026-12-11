@@ -298,3 +298,30 @@ class MetroSourceIssue(Base):
 
     source_id = Column(String(96), primary_key=True)
     details = Column(JSON, nullable=False, default=list)
+
+
+class AdmissionPdfReview(Base):
+    """Очередь Human-in-the-Loop (HITL) для сложных PDF-документов правил приёма."""
+
+    __tablename__ = "admission_pdf_reviews"
+
+    id = Column(Integer, primary_key=True, index=True)
+    source_id = Column(String(96), nullable=True, index=True)
+    institution_title = Column(String(240), nullable=False, default="Учебное заведение")
+    document_title = Column(String(260), nullable=False, default="Правила приёма (PDF)")
+    source_url = Column(String(500), nullable=False, default="")
+    kind = Column(String(24), nullable=False, default="university")  # university | college
+    content_sha256 = Column(String(64), nullable=False, index=True)
+    status = Column(String(24), nullable=False, default="pending_review", index=True)  # pending_review | auto_verified | approved | rejected
+    parser_mode = Column(String(32), nullable=False, default="pdf_deterministic")
+    pages_count = Column(Integer, nullable=False, default=0)
+    chars_per_page = Column(Integer, nullable=False, default=0)
+    confidence = Column(Float, nullable=False, default=0.0)
+    jev_assessment = Column(JSON, nullable=False, default=dict)
+    extracted_facts = Column(JSON, nullable=False, default=list)
+    extracted_programs = Column(JSON, nullable=False, default=list)
+    review_reason = Column(Text, nullable=False, default="")
+    reviewed_by = Column(String(120), nullable=True)
+    review_note = Column(Text, nullable=True)
+    reviewed_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=utc_now)

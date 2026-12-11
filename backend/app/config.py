@@ -21,6 +21,15 @@ LLM_API_KEY = os.getenv("LLM_API_KEY", "")
 LLM_MODEL = os.getenv("LLM_MODEL", "gpt-5.4-mini")
 LLM_CONFIGURED = bool(LLM_API_KEY and LLM_API_KEY != "your-api-key-here")
 LLM_AVAILABLE = LLM_ENABLED and LLM_CONFIGURED
+
+# TypeSafe AI (Jev) — System One decision model (0% ПДн: только обезличенный контекст и публичные источники)
+TYPESAFE_ENABLED = os.getenv("TYPESAFE_ENABLED", "true").lower() == "true"
+TYPESAFE_BASE_URL = os.getenv("TYPESAFE_BASE_URL", "https://api.typesafe.ai").rstrip("/")
+TYPESAFE_API_KEY = os.getenv("TYPESAFE_API_KEY", "")
+TYPESAFE_MODEL = os.getenv("TYPESAFE_MODEL", "jev-latest")
+TYPESAFE_DAILY_BUDGET = max(1, int(os.getenv("TYPESAFE_DAILY_BUDGET", "500")))
+TYPESAFE_CONFIGURED = bool(TYPESAFE_API_KEY and TYPESAFE_API_KEY != "your-typesafe-api-key")
+TYPESAFE_AVAILABLE = APP_ENV != "test" and TYPESAFE_ENABLED and TYPESAFE_CONFIGURED
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{BASE_DIR / 'tnavigation.db'}")
 
 MONITOR_INTERVAL_SECONDS = max(0, int(os.getenv("MONITOR_INTERVAL_SECONDS", "21600")))

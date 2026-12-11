@@ -36,7 +36,9 @@ from .russia_cities import (
 )
 
 from .config import TRUDVSEM_PROXY_URL
+from .hybrid_search import HybridSearchIndex, rank_dynamic_items
 from .public_http import PublicHTTP, SourceUnavailable, source_host
+from .system_one import classify_search_intent_with_jev
 
 router = APIRouter(prefix="/api/catalog")
 logger = logging.getLogger(__name__)
@@ -121,6 +123,30 @@ def _education_indexes():
         return {}, {}
     bundle = _load_education_bundle(path, path.stat().st_mtime_ns)
     return bundle[4], bundle[5]
+
+
+@lru_cache(maxsize=4)
+def _hybrid_education_index(path: Path, modified: int, kind: str) -> tuple[list[dict], HybridSearchIndex]:
+    rows = [row for row in _load_education_bundle(path, modified)[0] if row["kind"] == kind]
+    docs = [
+        (
+            row["id"],
+            " ".join(
+                filter(
+                    None,
+                    (
+                        row.get("title"),
+                        short_institution_title(row.get("title", "")),
+                        row.get("clean_city"),
+                        row.get("city"),
+                        row.get("region"),
+                    ),
+                )
+            ),
+        )
+        for row in rows
+    ]
+    return rows, HybridSearchIndex(docs)
 
 
 def russian_cities_base():
@@ -939,7 +965,7 @@ def list_cities(
 
 
 @router.get("/search")
-def search(
+async def search(
     kind: str = Query("university", pattern="^(university|college|internship|program)$"),
     q: str = Query("", max_length=160),
     region: str = Query("", max_length=160),
@@ -951,6 +977,7 @@ def search(
     effective_region = region or resolved_region
     sync = (db.get(DirectorySync, f"{WORK_SYNC}:{REGION_CODES[effective_region]}")
             if effective_region in REGION_CODES else None) or db.get(DirectorySync, WORK_SYNC)
+    cached_index: HybridSearchIndex | None = None
     if kind == "internship":
         items = [{**row.payload, "region": metro_region(row.payload["region"])} for row in db.query(DirectoryEntry)]
         items.extend(_career_vacancies(db, effective_region))
@@ -965,64 +992,138 @@ def search(
             items.append({
                 "id": f"program:{program.id}", "kind": kind, "type": program.type,
                 "title": program.title, "institution": program.institution,
+                "industry": program.industry, "summary": program.summary,
                 "city": program.city, "region": "", "source_url": program.source_url,
                 "source_state": check.status if check else "unverified",
                 "last_checked_at": check.rules_verified_at.isoformat() if check and check.rules_verified_at else None,
             })
         source, url = "Сайты учебных заведений и организаторов", None
     else:
-        items = [row for row in education_rows() if row["kind"] == kind]
+        path = snapshot_path()
+        if path.exists():
+            items, cached_index = _hybrid_education_index(path, path.stat().st_mtime_ns, kind)
+        else:
+            items = []
         source = "Мониторинг Минпросвещения · Если быть точным" if kind == "college" else "Мониторинг Минобрнауки · Если быть точным"
         url = SOURCES[kind]
 
-    words = normalize(q).split()
     regions = sorted(
         {item["region"] for item in items if item["region"]} | (set(METROS) if kind != "program" else set()),
         key=lambda name: (name not in METROS, normalize(name)),
     )
-    code_matches = {}
-    if kind in ("university", "college") and re.search(r"\b\d{2}\.\d{2}", q):
-        ids = [row["id"] for row in items if row["region"] in METROS and (not effective_region or row["region"] == effective_region)]
-        for check in db.query(MetroSourceCheck).filter(MetroSourceCheck.source_id.in_(ids)):
-            code_matches[check.source_id] = " ".join(
-                f"{prog['code']} {prog['title']}" for page in check.pages
-                if matches_education_level(kind, page["url"], page["title"])
-                for prog in page["programs"]
-            )
 
+    # Геофильтр по региону и городу (сначала точный город, если пусто — регион)
     target_city_key = norm_key(resolved_city) if resolved_city else ""
-    matching = []
     if target_city_key:
-        exact_city_items = []
-        region_fallback_items = []
-        for item in items:
+        exact_indices: list[int] = []
+        region_indices: list[int] = []
+        for idx, item in enumerate(items):
             if region and item["region"] != region:
-                continue
-            searchable = normalize(" ".join(item.get(key) or "" for key in ("title", "institution", "city", "clean_city", "region")))
-            if not all(word in searchable + " " + normalize(code_matches.get(item["id"], "")) for word in words):
                 continue
             item_city_key = norm_key(item.get("clean_city") or clean_city_name(item.get("city"), item.get("region", "")))
             if kind == "program":
                 if target_city_key in norm_key(item.get("city")) or any(x in norm_key(item.get("city")) for x in ("онлайн", "все регионы")):
-                    exact_city_items.append(item)
+                    exact_indices.append(idx)
             elif kind == "internship":
                 if item_city_key == target_city_key or (resolved_region and item.get("region") == resolved_region):
-                    exact_city_items.append(item)
+                    exact_indices.append(idx)
             else:
                 if item_city_key == target_city_key:
-                    exact_city_items.append(item)
+                    exact_indices.append(idx)
                 elif resolved_region and item.get("region") == resolved_region:
-                    region_fallback_items.append(item)
-        matching = exact_city_items if exact_city_items else region_fallback_items
+                    region_indices.append(idx)
+        geo_indices = exact_indices if exact_indices else region_indices
     else:
-        for item in items:
-            if region and item["region"] != region:
-                continue
-            searchable = normalize(" ".join(item.get(key) or "" for key in ("title", "institution", "city", "clean_city", "region")))
-            if all(word in searchable + " " + normalize(code_matches.get(item["id"], "")) for word in words):
-                matching.append(item)
+        geo_indices = [idx for idx, item in enumerate(items) if not region or item["region"] == region]
 
-    matching.sort(key=lambda item: (normalize(item["title"]), item["id"]))
+    q_clean = q.strip()
+    search_mode = "browse"
+    search_concepts: list[str] = []
+    jev_intent: dict | None = None
+    search_meta_by_id: dict[str, dict] = {}
+
+    if not q_clean:
+        matching = [items[idx] for idx in geo_indices]
+        matching.sort(key=lambda item: (normalize(item["title"]), item["id"]))
+    else:
+        # 1) Проверка поиска по точному коду специальности (например, 09.02.07)
+        is_code_query = bool(re.search(r"\b\d{2}\.\d{2}", q_clean))
+        code_hit_ids: set[str] = set()
+        if kind in ("university", "college") and is_code_query:
+            words = normalize(q_clean).split()
+            ids = [items[idx]["id"] for idx in geo_indices if items[idx]["region"] in METROS]
+            for check in db.query(MetroSourceCheck).filter(MetroSourceCheck.source_id.in_(ids)):
+                blob = normalize(" ".join(
+                    f"{prog['code']} {prog['title']}" for pg in check.pages
+                    if matches_education_level(kind, pg["url"], pg["title"])
+                    for prog in pg["programs"]
+                ))
+                if all(w in blob for w in words):
+                    code_hit_ids.add(check.source_id)
+
+        # 2) Опциональный System One (Jev) роутер для свободных смысловых запросов (>= 2 слов)
+        boost_industry: str | None = None
+        if not is_code_query and len(q_clean.split()) >= 2:
+            intent = await classify_search_intent_with_jev(q_clean, [ind["name"] for ind in INDUSTRIES])
+            if intent and intent.get("industry") and (intent.get("industry_confidence") or 0.0) >= 0.65:
+                boost_industry = intent["industry"]
+                jev_intent = {
+                    "industry": intent["industry"],
+                    "confidence": intent["industry_confidence"],
+                    "target_kind": intent.get("target_kind"),
+                    "model": intent.get("model"),
+                }
+
+        # 3) Гибридный поиск: Okapi BM25 + Dense Semantic Embeddings + RRF Fusion
+        if cached_index is not None:
+            res = cached_index.search(
+                q_clean,
+                allowed_indices=set(geo_indices),
+                boost_industry=boost_industry,
+                top_k=max(200, page * 25),
+            )
+            hits = res["hits"]
+            search_mode = res["mode"]
+            search_concepts = res["query_concepts"]
+            hit_map = {h["id"]: h for h in hits}
+            matching = [items[h["idx"]] for h in hits]
+            if code_hit_ids:
+                existing_ids = set(hit_map.keys())
+                extra_code_items = [items[idx] for idx in geo_indices if items[idx]["id"] in code_hit_ids and items[idx]["id"] not in existing_ids]
+                matching = extra_code_items + matching
+                for it in extra_code_items:
+                    hit_map[it["id"]] = {"bm25_score": 10.0, "vector_score": 1.0, "match_kind": "code", "matched_concepts": ["Код специальности"]}
+            search_meta_by_id = {
+                doc_id: {
+                    "bm25_score": h["bm25_score"],
+                    "vector_score": h["vector_score"],
+                    "match_kind": h["match_kind"],
+                    "matched_concepts": h["matched_concepts"],
+                }
+                for doc_id, h in hit_map.items()
+            }
+        else:
+            scoped_items = [items[idx] for idx in geo_indices]
+            res = rank_dynamic_items(
+                scoped_items,
+                q_clean,
+                lambda it: " ".join(str(it.get(k) or "") for k in ("title", "institution", "industry", "summary", "city", "region", "format")),
+                boost_industry=boost_industry,
+            )
+            hits = res["hits"]
+            search_mode = res["mode"]
+            search_concepts = res["query_concepts"]
+            matching = [scoped_items[h["idx"]] for h in hits]
+            search_meta_by_id = {
+                str(scoped_items[h["idx"]].get("id", h["idx"])): {
+                    "bm25_score": h["bm25_score"],
+                    "vector_score": h["vector_score"],
+                    "match_kind": h["match_kind"],
+                    "matched_concepts": h["matched_concepts"],
+                }
+                for h in hits
+            }
+
     size = 25
     page_items = matching[(page - 1) * size : page * size]
     if kind in ("university", "college"):
@@ -1036,9 +1137,19 @@ def search(
                 "website": (metro_sites[item["id"]].first_page or metro_sites[item["id"]].recovered_url or item["website"])
                 if item["id"] in metro_sites else item["website"],
                 "monitor": _monitor_summary(checks.get(item["id"]), bool(item["website"])),
+                **({"search_meta": search_meta_by_id[item["id"]]} if item["id"] in search_meta_by_id else {}),
             } if item["id"] in ids else {
                 **{k: v for k, v in item.items() if k != "clean_city"},
                 "short_title": short_institution_title(item.get("title", "")),
+                **({"search_meta": search_meta_by_id[item["id"]]} if item["id"] in search_meta_by_id else {}),
+            }
+            for item in page_items
+        ]
+    elif search_meta_by_id:
+        page_items = [
+            {
+                **{k: v for k, v in item.items() if k not in ("summary",)},
+                **({"search_meta": search_meta_by_id[str(item.get("id"))]} if str(item.get("id")) in search_meta_by_id else {}),
             }
             for item in page_items
         ]
@@ -1048,4 +1159,7 @@ def search(
         "year": max((row.get("year", 0) for row in items), default=0) or None,
         "sync_state": (sync.status if sync else "pending") if kind == "internship" else None,
         "synced_at": sync.succeeded_at.isoformat() if kind == "internship" and sync and sync.succeeded_at else None,
+        "search_mode": search_mode,
+        "search_concepts": search_concepts,
+        "jev_intent": jev_intent,
     }

@@ -15,6 +15,7 @@ from .admission_parser import PARSER_REVISION, fingerprint, matches_education_le
 from .config import LOCAL_DNS_PROXY_SUBNET, METRO_CHECK_INTERVAL_SECONDS, METRO_DIRECT_HOSTS, METRO_DIRECT_PROXY_URL
 from .database import SessionLocal
 from .directory import education_rows
+from .hitl_pipeline import evaluate_document_for_hitl, upsert_hitl_review
 from .metro_sources import METROS, MetroSource, host_key, source_directory
 from .models import MetroSourceCheck, MetroSourceIssue
 from .public_http import PublicHTTP, SourceUnavailable as Unavailable, bounded_body
@@ -119,6 +120,7 @@ class Scan:
         self.failures = set()
         self.successes = set()
         self.issues = {}
+        self.hitl_items = []
 
     async def fetch(self, url, label="", document=False, explicit=False, reference=False):
         if url in self.visited:
@@ -152,6 +154,16 @@ class Scan:
                 return
             elif body.startswith((b"%PDF", b"PK\x03\x04", b"\xd0\xcf\x11\xe0")):
                 parsed = await asyncio.to_thread(parse_document, body, actual, self.source.kind, label)
+                if body.startswith(b"%PDF") and self.source.kind in ("university", "college") and len(self.hitl_items) < 2:
+                    hitl_eval = await evaluate_document_for_hitl(
+                        body=body,
+                        institution_title=self.source.title,
+                        document_title=label or parsed["title"],
+                        source_url=actual,
+                        kind=self.source.kind,
+                        source_id=self.source.id,
+                    )
+                    self.hitl_items.append(hitl_eval)
             elif "html" in meta.get("content-type", "") and not document:
                 parsed = await asyncio.to_thread(
                     parse_html, body.decode(meta["encoding"], "replace"), actual, self.source.kind, explicit,
@@ -312,13 +324,13 @@ async def _scan_one(reader, source, previous):
     scan = Scan(reader, source, previous)
     try:
         result = await asyncio.wait_for(scan.run(), timeout=45)
-        return (*result, scan.issues)
+        return (*result, scan.issues, scan.hitl_items)
     except TimeoutError:
         scan.note_timeout(source.first_page or source.recovered_url or source.url)
-        return (*scan.result(), scan.issues)
+        return (*scan.result(), scan.issues, scan.hitl_items)
     except Exception:
         logger.exception("Could not check %s", source.id)
-        return "unavailable", previous, False, {source.first_page or source.url: "network"}
+        return "unavailable", previous, False, {source.first_page or source.url: "network"}, []
 
 
 async def run_batch(sources, *, size=36, priority_only=False):
@@ -366,6 +378,8 @@ async def run_batch(sources, *, size=36, priority_only=False):
                     issue = MetroSourceIssue(source_id=key)
                     db.add(issue)
                 issue.details = [{"url": url, "reason": reason} for url, reason in result[3].items()][:12]
+                for hitl_eval in (result[4] if len(result) > 4 else ()):
+                    upsert_hitl_review(db, hitl_eval)
         db.commit()
     logger.info("MVP city scan: %s (%s)", len(scans), ", ".join(sorted({r[0] for r in scans})))
     return len(scans)

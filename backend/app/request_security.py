@@ -9,6 +9,8 @@ from .auth import EXAMPLE_COOKIE, SESSION_COOKIE
 from .config import PUBLIC_ORIGIN
 
 MAX_REQUEST_BYTES = 64 * 1024
+MAX_PDF_UPLOAD_BYTES = 5 * 1024 * 1024
+PDF_UPLOAD_PATHS = {"/api/hitl/ingest-pdf"}
 SAFE_METHODS = {"GET", "HEAD", "OPTIONS"}
 
 
@@ -29,10 +31,11 @@ class RequestSecurity:
                 or (cookie_auth and request.headers.get("x-tn-browser") != "1" and not request.headers.get("authorization"))):
                 await JSONResponse({"detail": "Запрос отклонён"}, status_code=403)(scope, receive, send)
                 return
+            max_bytes = MAX_PDF_UPLOAD_BYTES if scope["path"] in PDF_UPLOAD_PATHS else MAX_REQUEST_BYTES
             body = bytearray()
             try:
                 async for chunk in request.stream():
-                    if len(body) + len(chunk) > MAX_REQUEST_BYTES:
+                    if len(body) + len(chunk) > max_bytes:
                         await JSONResponse({"detail": "Слишком большой запрос"}, status_code=413)(scope, receive, send)
                         return
                     body.extend(chunk)

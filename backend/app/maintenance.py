@@ -22,6 +22,7 @@ from . import models
 from .config import BASE_DIR, DEMO_ENABLED, METRO_CHECK_INTERVAL_SECONDS, MONITOR_INTERVAL_SECONDS, PRODUCTION, validate_config
 from .database import Base, SessionLocal, engine
 from .directory import DEMO_SLUGS, seed_internship_cache, sync_internships, sync_metro_internships
+from .hitl_pipeline import seed_sample_hitl_reviews
 from .seed import seed_database
 
 logger = logging.getLogger(__name__)
@@ -72,7 +73,7 @@ def migrate_and_seed():
             baseline = {
                 table.name: set(table.columns.keys()) - added_columns.get(table.name, set())
                 for table in Base.metadata.sorted_tables
-                if table.name not in {"auth_sessions", "demo_state", "plan_programs"}
+                if table.name not in {"auth_sessions", "demo_state", "plan_programs", "admission_pdf_reviews"}
             }
             if not all(name in existing and {c["name"] for c in schema.get_columns(name)} == columns
                        for name, columns in baseline.items()):
@@ -82,6 +83,7 @@ def migrate_and_seed():
     with database_lock("schema", 201, wait=True), SessionLocal() as db:
         seed_database(db)
         seed_internship_cache(db)
+        seed_sample_hitl_reviews(db)
 
 
 def initialize_database():

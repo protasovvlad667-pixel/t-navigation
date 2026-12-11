@@ -109,3 +109,28 @@ class QuizRequest(BaseModel):
 
 class ProfileImportRequest(BaseModel):
     code: str = Field(min_length=12, max_length=80)
+
+
+class AchievementClassifyRequest(BaseModel):
+    title: str = Field(min_length=2, max_length=200)
+    kind: Literal["github", "olympiad", "certificate"] = "olympiad"
+    industry: Optional[str] = Field(default=None, max_length=120)
+
+
+class HitlAnalyzeRequest(BaseModel):
+    institution_title: str = Field(min_length=2, max_length=240)
+    document_title: str = Field(default="Правила приёма (PDF)", min_length=2, max_length=260)
+    kind: Literal["university", "college"] = "university"
+    source_url: str = Field(default="", max_length=500)
+    text: str = Field(default="", max_length=48000)
+
+    @model_validator(mode="after")
+    def validate_source_or_text(self):
+        if not self.text.strip() and not self.source_url.strip():
+            raise ValueError("Укажите текст документа или ссылку на PDF правил приёма")
+        return self
+
+
+class HitlDecisionRequest(BaseModel):
+    decision: Literal["approved", "rejected", "pending_review"]
+    note: str = Field(default="", max_length=600)

@@ -15,11 +15,15 @@ from sqlalchemy.exc import IntegrityError
 
 from .database import get_db
 from .maintenance import benchmark, database_lock, initialize_database
-from .models import AuthSession, User, Profile, Program, Topic, UserPlan, PlanStep, Achievement, RuleSnapshot, ProgramSourceCheck, ProfileShare, utc_now
+from .models import (
+    AdmissionPdfReview, AuthSession, User, Profile, Program, Topic, UserPlan, PlanStep,
+    Achievement, RuleSnapshot, ProgramSourceCheck, ProfileShare, utc_now,
+)
 from .schemas import (
     RegisterRequest, LoginRequest, AccountUpdateRequest, ProfilePayload, PlanBuildRequest,
     HoursUpdateRequest, StepToggleRequest, AchievementCreateRequest,
-    SyntheticVuzSwitchRequest, AgentCheckRequest, QuizRequest, ProfileImportRequest
+    SyntheticVuzSwitchRequest, AgentCheckRequest, QuizRequest, ProfileImportRequest,
+    AchievementClassifyRequest, HitlAnalyzeRequest, HitlDecisionRequest,
 )
 from .auth import EXAMPLE_COOKIE, InvalidSession, create_session, get_optional_user, hash_password, revoke_session, verify_password
 from .catalog_data import (
@@ -30,8 +34,12 @@ from .catalog_data import (
 )
 from .engine import (
     evaluate_programs, build_or_recalculate_plan,
-    verify_achievement_ib, infer_achievement_topics,
+    verify_achievement_ib, infer_achievement_topics, _infer_achievement_topics_explicit,
 )
+from .hitl_pipeline import evaluate_document_for_hitl, serialize_hitl_review, upsert_hitl_review
+from .hybrid_search import VECTOR_DIM
+from .public_http import PublicHTTP, SourceUnavailable, bounded_body, source_host
+from .system_one import classify_achievement_with_jev, sanitize_for_external_ai, system_one_status
 from .synthetic_vuz import (
     SYNTHETIC_VERSIONS, get_synthetic_version, set_synthetic_version, render_synthetic_html
 )
@@ -911,6 +919,7 @@ async def api_add_achievement(
         req.covered_topic_slugs,
         title=req.title,
         industry=prof_read.industry,
+        user_name=(user.display_name if user else ""),
     )
     prof = _owned_profile(db, profile_id, user, write=True)
     ach = Achievement(
@@ -1042,3 +1051,201 @@ async def api_run_agent(req: AgentCheckRequest, db: Session = Depends(get_db)):
 @app.post("/api/metrics/benchmark", dependencies=[Depends(require_demo_admin)])
 async def api_metrics_benchmark():
     return await benchmark()
+
+
+# --- System One (TypeSafe AI Jev), Гибридный поиск и Human-in-the-Loop (HITL) для PDF-правил ---
+
+def _require_registered_or_admin(db: Session, request: Request) -> str:
+    """Возвращает имя модератора (без email/ПДн); запрещает анонимные и гостевые сессии."""
+    supplied = request.headers.get("X-Demo-Key", "")
+    if DEMO_ENABLED and DEMO_ADMIN_SECRET and compare_digest(supplied.encode(), DEMO_ADMIN_SECRET.encode()):
+        return "Куратор стенда"
+    user = get_optional_user(db, request)
+    if not user:
+        raise HTTPException(status_code=401, detail="Войдите в аккаунт для загрузки и модерации PDF-правил.")
+    if _guest(user) or _example(user):
+        raise HTTPException(status_code=403, detail="Загрузка и модерация PDF доступны зарегистрированным пользователям.")
+    return (user.display_name or "Куратор")[:80]
+
+
+def _hitl_counts(db: Session) -> dict:
+    rows = db.query(AdmissionPdfReview.status).all()
+    counts = {"pending_review": 0, "auto_verified": 0, "approved": 0, "rejected": 0, "total": len(rows)}
+    for (st,) in rows:
+        if st in counts:
+            counts[st] += 1
+    return counts
+
+
+@app.get("/api/ai/status")
+def api_ai_status(db: Session = Depends(get_db)):
+    return {
+        "system_one": system_one_status(),
+        "hybrid_search": {
+            "engine": "Okapi BM25 + Dense Semantic Embeddings + RRF (k=60)",
+            "vector_dim": VECTOR_DIM,
+            "bm25_k1": 1.5,
+            "bm25_b": 0.75,
+        },
+        "hitl": _hitl_counts(db),
+    }
+
+
+@app.post("/api/ai/classify-achievement")
+async def api_classify_achievement(
+    req: AchievementClassifyRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Классифицирует обезличенное название диплома/сертификата: детерминированные правила + Jev (System One)."""
+    limits.check((("classify-ach", client_ip(request)), 20, 60))
+    user = get_optional_user(db, request)
+    user_name = user.display_name if user else ""
+    _, pii_redacted = sanitize_for_external_ai(req.title, user_name=user_name)
+    explicit = _infer_achievement_topics_explicit(req.title, req.kind)
+    fallback = infer_achievement_topics(req.title, req.kind, req.industry)
+
+    jev = await classify_achievement_with_jev(
+        req.title,
+        kind=req.kind,
+        industry=req.industry,
+        user_name=user_name,
+    )
+    source = "deterministic"
+    topics = list(fallback)
+    if jev and jev.get("topics"):
+        if not explicit:
+            topics = list(jev["topics"])
+            if req.kind == "olympiad" and "olymp_practice" not in topics and len(topics) < 3:
+                if any(s in topics for s in ("informatics_oge_ege", "algorithms", "math_vi", "physics_engineering")):
+                    topics.append("olymp_practice")
+            source = "jev_system_one"
+        else:
+            topics = list(explicit)
+            for slug in jev["topics"]:
+                if slug not in topics and jev.get("primary_confidence", 0.0) >= 0.75 and len(topics) < 3:
+                    topics.append(slug)
+            source = "deterministic+jev"
+
+    return {
+        "topics": topics[:3],
+        "explicit_topics": explicit,
+        "source": source,
+        "pii_redacted": pii_redacted or bool(jev and jev.get("pii_redacted")),
+        "jev": jev,
+    }
+
+
+@app.get("/api/hitl/reviews")
+def api_list_hitl_reviews(
+    status: Optional[str] = None,
+    db: Session = Depends(get_db),
+):
+    query = db.query(AdmissionPdfReview)
+    if status in {"pending_review", "auto_verified", "approved", "rejected"}:
+        query = query.filter(AdmissionPdfReview.status == status)
+    rows = query.order_by(AdmissionPdfReview.id.desc()).limit(60).all()
+    return {
+        "items": [serialize_hitl_review(row) for row in rows],
+        "counts": _hitl_counts(db),
+        "system_one": system_one_status(),
+    }
+
+
+@app.post("/api/hitl/ingest-pdf")
+async def api_ingest_hitl_pdf(
+    request: Request,
+    institution_title: str = "Учебное заведение",
+    document_title: str = "Правила приёма (PDF)",
+    kind: str = "university",
+    source_url: str = "",
+    db: Session = Depends(get_db),
+):
+    """Загружает PDF-файл правил приёма (до 5 МБ), разбирает постранично с цитатами и прогоняет через Jev HITL."""
+    _require_registered_or_admin(db, request)
+    limits.check((("hitl-ingest", client_ip(request)), 10, 60))
+    body = await request.body()
+    if not body or not body.startswith(b"%PDF-"):
+        raise HTTPException(status_code=422, detail="Загрузите корректный PDF-файл (заголовок %PDF-).")
+    if len(body) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Размер PDF не должен превышать 5 МБ.")
+    clean_kind = kind if kind in ("university", "college") else "university"
+    evaluation = await evaluate_document_for_hitl(
+        body=body,
+        institution_title=institution_title.strip()[:240] or "Учебное заведение",
+        document_title=document_title.strip()[:260] or "Правила приёма (PDF)",
+        source_url=source_url.strip()[:500],
+        kind=clean_kind,
+    )
+    row = upsert_hitl_review(db, evaluation)
+    db.commit()
+    return {"review": serialize_hitl_review(row), "counts": _hitl_counts(db)}
+
+
+@app.post("/api/hitl/analyze")
+async def api_analyze_hitl_document(
+    req: HitlAnalyzeRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Разбирает текст документа правил приёма или публичный URL PDF (строго через SSRF-границу PublicHTTP)."""
+    _require_registered_or_admin(db, request)
+    limits.check((("hitl-analyze", client_ip(request)), 10, 60))
+
+    pdf_bytes: Optional[bytes] = None
+    doc_text: Optional[str] = req.text.strip() or None
+    if not doc_text and req.source_url.strip():
+        url = req.source_url.strip()
+        host = source_host(url)
+        if not host:
+            raise HTTPException(status_code=422, detail="Укажите корректный публичный HTTPS-адрес документа.")
+        scope = {host, host.removeprefix("www.")} if host.startswith("www.") else {host}
+        try:
+            async with PublicHTTP(user_agent="T-Navigation-HITL/2.0") as client:
+                async with client.stream(url, scope) as response:
+                    response.raise_for_status()
+                    raw = await bounded_body(response, 5 * 1024 * 1024)
+            if raw.startswith(b"%PDF"):
+                pdf_bytes = raw
+            else:
+                from bs4 import BeautifulSoup
+                soup = BeautifulSoup(raw.decode("utf-8", "replace"), "html.parser")
+                for tag in soup.select("script, style, nav, footer, header, noscript"):
+                    tag.decompose()
+                doc_text = "\n".join(ln.strip() for ln in soup.get_text("\n").splitlines() if ln.strip())[:45000]
+        except (SourceUnavailable, Exception) as exc:
+            logger.info("HITL URL fetch unavailable (%s)", type(exc).__name__)
+            raise HTTPException(status_code=422, detail="Не удалось безопасно загрузить документ по указанной ссылке.")
+
+    evaluation = await evaluate_document_for_hitl(
+        body=pdf_bytes,
+        text=doc_text,
+        institution_title=req.institution_title.strip(),
+        document_title=req.document_title.strip(),
+        source_url=req.source_url.strip(),
+        kind=req.kind,
+    )
+    row = upsert_hitl_review(db, evaluation)
+    db.commit()
+    return {"review": serialize_hitl_review(row), "counts": _hitl_counts(db)}
+
+
+@app.post("/api/hitl/reviews/{review_id}/decision")
+def api_hitl_decision(
+    review_id: int,
+    req: HitlDecisionRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+):
+    """Сохраняет решение модератора по PDF-документу в очереди Human-in-the-Loop."""
+    reviewer = _require_registered_or_admin(db, request)
+    limits.check((("hitl-decision", client_ip(request)), 30, 60))
+    row = db.query(AdmissionPdfReview).filter(AdmissionPdfReview.id == review_id).first()
+    if not row:
+        raise HTTPException(status_code=404, detail="Документ не найден в очереди модерации.")
+    row.status = req.decision
+    row.reviewed_by = reviewer
+    row.review_note = req.note.strip() or None
+    row.reviewed_at = utc_now()
+    db.commit()
+    return {"review": serialize_hitl_review(row), "counts": _hitl_counts(db)}
