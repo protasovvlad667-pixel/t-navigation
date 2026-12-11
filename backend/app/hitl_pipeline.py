@@ -36,6 +36,7 @@ from .admission_parser import (
 )
 from .models import AdmissionPdfReview, utc_now
 from .system_one import triage_admission_document_with_jev
+from .ugs_codes import parse_specialty_code
 
 logger = logging.getLogger(__name__)
 
@@ -93,7 +94,19 @@ def extract_pdf_with_citations(
                     prog = _program(line, url, doc_year)
                     if prog and len(programs) < 120:
                         key = (prog["code"], prog["title"])
-                        programs.setdefault(key, {**prog, "page": page_idx})
+                        ugs = parse_specialty_code(prog["code"])
+                        enriched = {
+                            **prog,
+                            "page": page_idx,
+                            **({
+                                "ugs_title": ugs["ugs_title"],
+                                "profession": ugs["profession"],
+                                "level": ugs["level"],
+                                "level_label": ugs["level_label"],
+                                "industry": ugs["industry"],
+                            } if ugs else {}),
+                        }
+                        programs.setdefault(key, enriched)
     except Exception as exc:
         logger.warning("PDF citation extraction failed (%s)", type(exc).__name__)
 
@@ -151,7 +164,19 @@ def extract_text_with_citations(
         if kind != "career" and PROGRAM.search(line):
             prog = _program(line, url, doc_year)
             if prog and len(programs) < 120:
-                programs.setdefault((prog["code"], prog["title"]), {**prog, "page": current_page})
+                ugs = parse_specialty_code(prog["code"])
+                enriched = {
+                    **prog,
+                    "page": current_page,
+                    **({
+                        "ugs_title": ugs["ugs_title"],
+                        "profession": ugs["profession"],
+                        "level": ugs["level"],
+                        "level_label": ugs["level_label"],
+                        "industry": ugs["industry"],
+                    } if ugs else {}),
+                }
+                programs.setdefault((prog["code"], prog["title"]), enriched)
 
     total_chars = sum(len(line) for line in raw_lines)
     return {

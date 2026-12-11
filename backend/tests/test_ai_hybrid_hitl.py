@@ -260,3 +260,40 @@ def test_hitl_analyze_citations_prompt_injection_and_moderation(browser, monkeyp
     ai_st = browser.get("/api/ai/status")
     assert ai_st.status_code == 200
     assert ai_st.json()["hybrid_search"]["vector_dim"] == 96
+
+
+# --- 4. Федеральный справочник кодов УГС (01–58) в поиске и HITL ---
+
+def test_ugs_code_resolution_and_catalog_search(browser):
+    from app.ugs_codes import parse_specialty_code
+
+    spo = parse_specialty_code("09.02.07")
+    assert spo is not None
+    assert spo["level"] == "college"
+    assert spo["industry"] == "Информационные технологии и разработка"
+
+    sec = parse_specialty_code("10.05.01")
+    assert sec is not None
+    assert sec["level"] == "university"
+    assert "безопасн" in sec["ugs_title"].lower()
+
+    assert parse_specialty_code("99.99.99") is None
+
+    # Поиск по коду специальности 36.05.01 (Ветеринария) в каталоге
+    resp = browser.get("/api/catalog/search", params={"kind": "university", "q": "36.05.01"})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code_info"]["code"] == "36.05.01"
+    assert body["code_info"]["level"] == "university"
+    assert body["code_info"]["industry"] == "Ветеринария и работа с животными"
+    assert body["total"] > 0
+
+    # Обогащение кодов в HITL-извлечении
+    parsed = hitl_pipeline.extract_text_with_citations(
+        "Стр. 4\n09.03.04 Программная инженерия — приём документов до 25 июля 2027 года.",
+        label="Правила приёма 2027",
+    )
+    assert parsed["programs"]
+    assert parsed["programs"][0]["code"] == "09.03.04"
+    assert parsed["programs"][0]["level"] == "university"
+    assert parsed["programs"][0]["profession"]

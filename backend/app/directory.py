@@ -39,6 +39,7 @@ from .config import TRUDVSEM_PROXY_URL
 from .hybrid_search import HybridSearchIndex, rank_dynamic_items
 from .public_http import PublicHTTP, SourceUnavailable, source_host
 from .system_one import classify_search_intent_with_jev
+from .ugs_codes import parse_specialty_code
 
 router = APIRouter(prefix="/api/catalog")
 logger = logging.getLogger(__name__)
@@ -1040,14 +1041,16 @@ async def search(
     search_mode = "browse"
     search_concepts: list[str] = []
     jev_intent: dict | None = None
+    code_info: dict | None = None
     search_meta_by_id: dict[str, dict] = {}
 
     if not q_clean:
         matching = [items[idx] for idx in geo_indices]
         matching.sort(key=lambda item: (normalize(item["title"]), item["id"]))
     else:
-        # 1) Проверка поиска по точному коду специальности (например, 09.02.07)
-        is_code_query = bool(re.search(r"\b\d{2}\.\d{2}", q_clean))
+        # 1) Проверка поиска по федеральному коду УГС/ФГОС (например, 09.02.07, 10.05.01, 31.05.01)
+        code_info = parse_specialty_code(q_clean)
+        is_code_query = bool(code_info or re.search(r"\b\d{2}\.\d{2}", q_clean))
         code_hit_ids: set[str] = set()
         if kind in ("university", "college") and is_code_query:
             words = normalize(q_clean).split()
@@ -1061,8 +1064,12 @@ async def search(
                 if all(w in blob for w in words):
                     code_hit_ids.add(check.source_id)
 
-        # 2) Опциональный System One (Jev) роутер для свободных смысловых запросов (>= 2 слов)
-        boost_industry: str | None = None
+        # 2) Выбор целевой отрасли: сначала точный код УГС, иначе опциональный System One (Jev) для свободных запросов
+        boost_industry: str | None = code_info["industry"] if code_info else None
+        effective_query = (
+            f"{q_clean} {code_info['ugs_title']} {code_info['profession']}"
+            if code_info else q_clean
+        )
         if not is_code_query and len(q_clean.split()) >= 2:
             intent = await classify_search_intent_with_jev(q_clean, [ind["name"] for ind in INDUSTRIES])
             if intent and intent.get("industry") and (intent.get("industry_confidence") or 0.0) >= 0.65:
@@ -1077,7 +1084,7 @@ async def search(
         # 3) Гибридный поиск: Okapi BM25 + Dense Semantic Embeddings + RRF Fusion
         if cached_index is not None:
             res = cached_index.search(
-                q_clean,
+                effective_query,
                 allowed_indices=set(geo_indices),
                 boost_industry=boost_industry,
                 top_k=max(200, page * 25),
@@ -1106,7 +1113,7 @@ async def search(
             scoped_items = [items[idx] for idx in geo_indices]
             res = rank_dynamic_items(
                 scoped_items,
-                q_clean,
+                effective_query,
                 lambda it: " ".join(str(it.get(k) or "") for k in ("title", "institution", "industry", "summary", "city", "region", "format")),
                 boost_industry=boost_industry,
             )
@@ -1162,4 +1169,5 @@ async def search(
         "search_mode": search_mode,
         "search_concepts": search_concepts,
         "jev_intent": jev_intent,
+        "code_info": code_info,
     }
