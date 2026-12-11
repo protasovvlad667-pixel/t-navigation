@@ -71,7 +71,7 @@ class RequestLimits:
                 if end <= now:
                     count, end = 0, now + seconds
                 if count >= limit or (key not in self.entries and len(self.entries) >= 20_000):
-                    raise HTTPException(429, "Слишком много запросов. Попробуй позже.",
+                    raise HTTPException(429, "Слишком много запросов. Попробуйте позже.",
                                         headers={"Retry-After": str(max(1, int(end - now) + 1))})
                 self.entries[key] = (count + 1, end)
 
@@ -81,7 +81,7 @@ class RequestLimits:
             _, until, _ = self.failures.get(account, (0, 0, 0))
             remaining = until - monotonic()
             if remaining > 0:
-                raise HTTPException(429, "Слишком много попыток. Попробуй позже.",
+                raise HTTPException(429, "Слишком много попыток. Попробуйте позже.",
                                     headers={"Retry-After": str(int(remaining) + 1)})
 
     def login_failed(self, account):

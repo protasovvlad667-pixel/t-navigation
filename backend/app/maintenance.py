@@ -68,8 +68,12 @@ def migrate_and_seed():
         schema = inspect(connection)
         existing = set(schema.get_table_names())
         if "alembic_version" not in existing and existing:
-            baseline = {table.name: set(table.columns.keys()) for table in Base.metadata.sorted_tables
-                        if table.name not in {"auth_sessions", "demo_state", "plan_programs"}}
+            added_columns = {"profiles": {"vuz_admission_track"}}
+            baseline = {
+                table.name: set(table.columns.keys()) - added_columns.get(table.name, set())
+                for table in Base.metadata.sorted_tables
+                if table.name not in {"auth_sessions", "demo_state", "plan_programs"}
+            }
             if not all(name in existing and {c["name"] for c in schema.get_columns(name)} == columns
                        for name, columns in baseline.items()):
                 raise RuntimeError("Legacy database schema differs from the migration baseline")

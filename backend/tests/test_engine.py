@@ -122,16 +122,146 @@ def test_catalog_search_filters_and_paging(client):
 
 def test_quiz_and_industry_are_driven_by_input(client):
     meta = client.get("/api/catalog/meta").json()
-    assert len(meta["industries"]) == 24
+    assert len(meta["industries"]) == 16
     assert len(meta["quiz_questions"]) == 3
+    assert len(meta["quiz_interests"]) >= 10
+    assert len(meta["vuz_admission_tracks"]) == 6
+    assert len(meta["skills_catalog"]) >= 50
     for option in range(6):
         result = client.post("/api/quiz/evaluate", json={"answers": [option] * 3}).json()
         assert len(result["recommendations"]) == 3
         assert meta["quiz_questions"][0]["options"][option] in result["explanation"]
     assert client.post("/api/quiz/evaluate", json={"answers": [0, -1, 0]}).status_code == 422
-    result = client.post("/api/programs/evaluate", json={"industry": "Медицина"}).json()
-    assert result["recommended"] == []
+    # Медицина теперь имеет реальные кураторские программы; неизвестная отрасль — пустой список
+    med_result = client.post("/api/programs/evaluate", json={"industry": "Медицина"}).json()
+    assert len(med_result["recommended"]) >= 1
+    unknown_result = client.post("/api/programs/evaluate", json={"industry": "Несуществующая отрасль"}).json()
+    assert unknown_result["recommended"] == []
     assert client.post("/api/programs/evaluate", json={"budget_rub": -1}).status_code == 422
+
+
+def test_adaptive_quiz_up_to_three_interests(client):
+    meta = client.get("/api/catalog/meta").json()
+    coding = next(i for i in meta["quiz_interests"] if i["id"] == "coding_tech")
+    design = next(i for i in meta["quiz_interests"] if i["id"] == "design_visual")
+    options = [
+        coding["options"]["task"][0]["id"],
+        coding["options"]["role"][0]["id"],
+        design["options"]["result"][0]["id"],
+    ]
+    res = client.post("/api/quiz/evaluate", json={
+        "selected_interests": ["coding_tech", "design_visual"],
+        "selected_options": options,
+        "role": "school",
+    })
+    assert res.status_code == 200
+    data = res.json()
+    assert len(data["recommendations"]) == 3
+    assert data["recommendations"][0]["name"] == "Информационные технологии и разработка"
+    assert "Программирование и цифровые технологии" in data["detected_interests"]
+    # Более 3 интересов запрещено
+    too_many = client.post("/api/quiz/evaluate", json={
+        "selected_interests": ["coding_tech", "design_visual", "medicine_health", "law_society"],
+        "selected_options": [],
+    })
+    assert too_many.status_code == 422
+
+
+def test_vuz_admission_track_saved_and_evaluated(client):
+    created = client.post("/api/profiles", json={
+        "role": "school",
+        "grade": 11,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "vuz",
+        "vuz_admission_track": "olympiad",
+        "city": "Санкт-Петербург",
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    })
+    assert created.status_code == 200
+    body = created.json()
+    assert body["profile"]["vuz_admission_track"] == "olympiad"
+    olymp_cards = [p for p in body["evaluation"]["recommended"] if p["type"] == "olympiad"]
+    assert olymp_cards
+    assert any("олимпиад" in " ".join(p["fit_reasons"]).lower() for p in olymp_cards)
+
+    # Неизвестный способ поступления отклоняется валидацией
+    bad = client.post("/api/profiles", json={"goal_mode": "vuz", "vuz_admission_track": "magic"})
+    assert bad.status_code == 422
+
+
+def test_account_display_name_update_requires_registered_user(client):
+    assert client.patch("/api/auth/me", json={"display_name": "Аноним"}).status_code == 401
+    guest = client.post("/api/profiles", json={"city": "Москва"}).json()
+    assert client.patch("/api/auth/me", headers=auth(guest["token"]), json={"display_name": "Гость"}).status_code == 401
+    demo = client.post("/api/presets/school_it").json()
+    assert client.patch("/api/auth/me", headers=auth(demo["token"]), json={"display_name": "Демо"}).status_code == 401
+
+    reg = client.post("/api/auth/register", json={
+        "email": "profile-edit@example.org", "password": "strong-password-123", "display_name": "Иван",
+    })
+    assert reg.status_code == 200
+    headers = auth(reg.json()["token"])
+    updated = client.patch("/api/auth/me", headers=headers, json={"display_name": "Иван Петров"})
+    assert updated.status_code == 200
+    assert updated.json()["user"]["display_name"] == "Иван Петров"
+    assert client.get("/api/session", headers=headers).json()["user"]["display_name"] == "Иван Петров"
+
+
+def test_source_conditions_filters_outdated_pre_2026_data(client):
+    from app.database import SessionLocal
+    from app.models import MetroSourceCheck
+
+    colleges = client.get("/api/catalog/search", params={"kind": "college", "region": "Москва"}).json()
+    source_id = colleges["items"][0]["id"]
+    pages = [
+        {
+            "url": "https://example.org/admission",
+            "title": "Приёмная комиссия колледжа",
+            "kind": "html",
+            "relevant": True,
+            "year": 2026,
+            "checked_at": "2026-05-01T10:00:00",
+            "facts": [
+                {"kind": "deadline", "text": "Приём документов 2025", "year": 2025, "url": "https://example.org/2025"},
+                {"kind": "deadline", "text": "Приём документов 2026", "year": 2026, "url": "https://example.org/2026"},
+            ],
+            "programs": [
+                {"code": "09.02.07", "title": "ИСиП (набор 2025)", "year": 2025, "url": "https://example.org/p25", "attributes": []},
+                {"code": "09.02.07", "title": "ИСиП (набор 2026)", "year": 2026, "url": "https://example.org/p26", "attributes": []},
+            ],
+            "links": [
+                {"url": "https://example.org/rules-2025.pdf", "label": "Правила приёма 2025", "document": True},
+                {"url": "https://example.org/rules-2026.pdf", "label": "Правила приёма 2026", "document": True},
+            ],
+        },
+        {
+            "url": "https://example.org/archive-2025.pdf",
+            "title": "Правила приёма 2025",
+            "kind": "document",
+            "relevant": True,
+            "year": 2025,
+            "checked_at": "2025-05-01T10:00:00",
+            "facts": [],
+            "programs": [],
+            "links": [],
+        },
+    ]
+    with SessionLocal() as db:
+        row = db.get(MetroSourceCheck, source_id)
+        if row is None:
+            row = MetroSourceCheck(source_id=source_id, state="conditions", pages=pages, changes=[])
+            db.add(row)
+        else:
+            row.state = "conditions"
+            row.pages = pages
+            row.changes = []
+        db.commit()
+
+    cond = client.get(f"/api/catalog/source/{source_id}").json()
+    assert [f["year"] for f in cond["facts"]] == [2026]
+    assert [p["year"] for p in cond["programs"]] == [2026]
+    assert [d["title"] for d in cond["documents"]] == ["Правила приёма 2026"]
 
 
 def test_guest_progress_and_registration_preserve_ownership(client):
@@ -432,3 +562,431 @@ def test_sqlite_connections_enforce_foreign_keys():
 
     with engine.connect() as connection:
         assert connection.exec_driver_sql("PRAGMA foreign_keys").scalar_one() == 1
+
+
+def test_all_russia_cities_catalog_and_city_aggregator(client):
+    res = client.get("/api/catalog/cities")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] > 1000
+    assert data["regions_count"] == 89
+    names = {c["name"] for c in data["cities"]}
+    for expected in ("Москва", "Санкт-Петербург", "Казань", "Екатеринбург", "Краснодар", "Владивосток", "Калининград", "Сочи"):
+        assert expected in names
+
+    # Поиск по синониму (Екб -> Екатеринбург) и защита от дублей ё/е (Орел / Орёл)
+    ekb = client.get("/api/catalog/cities", params={"q": "Екб"}).json()
+    assert ekb["cities"] and ekb["cities"][0]["name"] == "Екатеринбург"
+    orel = client.get("/api/catalog/cities", params={"q": "орел"}).json()["cities"]
+    orel_in_region = [c for c in orel if c["region"] == "Орловская область"]
+    assert len(orel_in_region) == 1
+    assert orel_in_region[0]["name"] == "Орёл"
+    assert orel_in_region[0]["universities"] >= 6
+    assert orel_in_region[0]["colleges"] >= 16
+
+    # Поиск в каталоге по конкретному городу России (вузы и колледжи)
+    krd_univs = client.get("/api/catalog/search", params={"kind": "university", "city": "Краснодар"}).json()
+    assert krd_univs["total"] >= 10
+    vld_colleges = client.get("/api/catalog/search", params={"kind": "college", "city": "Владивосток"}).json()
+    assert vld_colleges["total"] >= 15
+
+    # Оценка профиля для любого города РФ возвращает локальный агрегатор (вузы, колледжи, стажировки)
+    ev = client.post("/api/programs/evaluate", json={
+        "role": "school",
+        "grade": 11,
+        "industry": "Медицина и здравоохранение",
+        "goal_mode": "vuz",
+        "city": "Краснодар",
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    }).json()
+    city_dir = ev["city_directory"]
+    assert city_dir["city"] == "Краснодар"
+    assert city_dir["region"] == "Краснодарский край"
+    assert city_dir["universities_count"] >= 2
+    assert city_dir["colleges_count"] >= 2
+    assert len(city_dir["universities"]) >= 1
+    assert len(city_dir["colleges"]) >= 1
+
+    # Сборка полноценного плана по реальному колледжу в г. Орёл (из общероссийского реестра)
+    orel_prof = client.post("/api/profiles", json={
+        "role": "school",
+        "grade": 9,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "college",
+        "city": "Орёл",
+        "budget_rub": 0,
+        "hours_per_week": 5,
+    })
+    assert orel_prof.status_code == 200
+    orel_data = orel_prof.json()
+    orel_dir = orel_data["evaluation"]["city_directory"]
+    assert orel_dir["city"] == "Орёл"
+    assert orel_dir["colleges_count"] >= 3
+    # Узкопрофильные медколледж, музучилище и медицинские стажировки не должны попадать в подборку по ИТ
+    assert all("медицин" not in c["title"].lower() and "музыкальн" not in c["title"].lower() for c in orel_dir["colleges"])
+    assert all("врач" not in it["title"].lower() for it in orel_dir["internships"])
+    assert all("МЦЕНСК" not in u["title"].upper() and "ЛИВЕНСК" not in u["title"].upper() for u in orel_dir["universities"])
+    first_college_id = orel_dir["colleges"][0]["id"]
+    built = client.post(
+        "/api/plans/build",
+        headers=auth(orel_data["token"]),
+        json={"profile_id": orel_data["profile"]["id"], "program_ids": [], "directory_ids": [first_college_id]},
+    )
+    assert built.status_code == 200
+    plan = built.json()["plan"]
+    assert plan["total_steps"] >= 3
+    assert plan["selected_programs"][0]["city"] == "Орёл"
+    # Каталог отдаёт короткие читаемые названия учебных заведений
+    orel_search = client.get("/api/catalog/search", params={"kind": "college", "city": "Орёл"}).json()
+    assert orel_search["items"] and orel_search["items"][0].get("short_title")
+
+
+def test_ninth_grader_vuz_future_year_and_parent_college_child(client):
+    # 9-классник, планирующий идти в 10-11 класс и поступать в вуз в 2029 году, видит вузы с предупреждением об актуальных правилах
+    ev_school = client.post("/api/programs/evaluate", json={
+        "role": "school",
+        "grade": 9,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "vuz",
+        "vuz_admission_track": "ege",
+        "city": "Москва",
+        "target_year": 2029,
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    })
+    assert ev_school.status_code == 200
+    recs = ev_school.json()["recommended"]
+    assert any(p["type"] == "vuz_ege" for p in recs)
+
+    # Родитель ребёнка-студента колледжа (grade=None) получает программы поступления в вуз после колледжа
+    ev_parent = client.post("/api/programs/evaluate", json={
+        "role": "parent",
+        "grade": None,
+        "fgos_code": "09.02.07",
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "vuz",
+        "vuz_admission_track": "vi_spo",
+        "city": "Москва",
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    })
+    assert ev_parent.status_code == 200
+    parent_recs = ev_parent.json()["recommended"]
+    assert any(p["type"] == "vuz_vi" for p in parent_recs)
+
+
+def test_relocation_dorm_ege_and_internship_preferences(client):
+    # 1. ЕГЭ предметы + балл пробников + переезд с общежитием
+    ev_vuz = client.post("/api/programs/evaluate", json={
+        "role": "school",
+        "grade": 11,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "vuz",
+        "vuz_admission_track": "ege",
+        "city": "Орёл",
+        "relocation_pref": "relocate",
+        "needs_dorm": True,
+        "ege_subjects": ["Русский язык", "Профильная математика", "Информатика"],
+        "mock_ege_score": 265,
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    })
+    assert ev_vuz.status_code == 200
+    recs = ev_vuz.json()["recommended"]
+    vuz_cards = [p for p in recs if p["type"] == "vuz_ege"]
+    assert vuz_cards
+    assert any("общежити" in " ".join(p["fit_reasons"]).lower() for p in vuz_cards)
+    assert any("предметы егэ" in " ".join(p["fit_reasons"]).lower() for p in vuz_cards)
+
+    # 2. Онлайн-режим отсекает чисто очные программы
+    ev_online = client.post("/api/programs/evaluate", json={
+        "role": "school",
+        "grade": 9,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "college",
+        "city": "Москва",
+        "relocation_pref": "online",
+        "budget_rub": 0,
+        "hours_per_week": 5,
+    })
+    assert ev_online.status_code == 200
+    assert all(
+        any(k in f"{p['format']} {p['city']}".lower() for k in ("онлайн", "удалённо", "удаленно", "гибрид"))
+        for p in ev_online.json()["recommended"]
+    )
+
+    # 3. Стажировка: без резюме добавляется шаг резюме, с резюме — зачитывается автоматически
+    no_res = client.post("/api/profiles", json={
+        "role": "spo",
+        "grade": None,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "internship",
+        "format_pref": "Гибрид",
+        "paid_internship_only": True,
+        "has_resume": False,
+        "city": "Москва",
+        "hours_per_week": 6,
+    }).json()
+    p1_id = no_res["profile"]["id"]
+    intern_ids = [p["id"] for p in no_res["evaluation"]["recommended"] if p["type"] == "internship"][:1]
+    assert intern_ids
+    plan_no_resume = client.post(
+        "/api/plans/build",
+        headers=auth(no_res["token"]),
+        json={"profile_id": p1_id, "program_ids": intern_ids},
+    ).json()["plan"]
+    resume_step = next(st for st in plan_no_resume["steps"] if st["topic_slug"] == "interview_prep")
+    assert resume_step["status"] == "todo"
+
+    with_res = client.post("/api/profiles", json={
+        "role": "spo",
+        "grade": None,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "internship",
+        "format_pref": "Гибрид",
+        "paid_internship_only": True,
+        "has_resume": True,
+        "city": "Москва",
+        "hours_per_week": 6,
+    }).json()
+    plan_with_resume = client.post(
+        "/api/plans/build",
+        headers=auth(with_res["token"]),
+        json={"profile_id": with_res["profile"]["id"], "program_ids": intern_ids},
+    ).json()["plan"]
+    credited = next(st for st in plan_with_resume["steps"] if st["topic_slug"] == "interview_prep")
+    assert credited["status"] == "done"
+    assert credited["covered_by_achievement"] == "Резюме уже готово"
+
+
+def test_plan_archive_restore_and_ownership_security(client):
+    created = client.post("/api/profiles", json={
+        "role": "school",
+        "grade": 9,
+        "industry": "Информационные технологии и разработка",
+        "goal_mode": "college",
+        "city": "Казань",
+        "gpa": 4.8,
+        "budget_rub": 0,
+        "hours_per_week": 6,
+    }).json()
+    prof_id = created["profile"]["id"]
+    tok = created["token"]
+    prog_ids = [p["id"] for p in created["evaluation"]["recommended"][:1]]
+    built = client.post("/api/plans/build", headers=auth(tok), json={"profile_id": prof_id, "program_ids": prog_ids}).json()
+    first_plan_id = built["plan"]["id"]
+    first_step_id = built["plan"]["steps"][0]["id"]
+    assert client.patch(f"/api/plans/{first_plan_id}/steps/{first_step_id}", headers=auth(tok), json={"status": "done"}).status_code == 200
+
+    # Проверка прав доступа: без токена 401, чужой пользователь 404
+    assert client.post(f"/api/profiles/{prof_id}/archive-plan").status_code == 401
+    assert client.post(f"/api/plans/{first_plan_id}/restore").status_code == 401
+    other = client.post("/api/profiles", json={"city": "Москва"}).json()
+    assert client.post(f"/api/profiles/{prof_id}/archive-plan", headers=auth(other["token"])).status_code == 404
+    assert client.post(f"/api/plans/{first_plan_id}/restore", headers=auth(other["token"])).status_code == 404
+
+    # Архивация текущего плана («Я передумал / сменить цель») сохраняет прогресс в истории
+    archived = client.post(f"/api/profiles/{prof_id}/archive-plan", headers=auth(tok))
+    assert archived.status_code == 200
+    body = archived.json()
+    assert body["plan"] is None
+    assert len(body["plan_history"]) == 1
+    assert body["plan_history"][0]["id"] == first_plan_id
+    assert body["plan_history"][0]["done_count"] == 1
+
+    # Восстановление прежнего плана из истории возвращает прогресс 100%
+    restored = client.post(f"/api/plans/{first_plan_id}/restore", headers=auth(tok))
+    assert restored.status_code == 200
+    rbody = restored.json()
+    assert rbody["plan"]["id"] == first_plan_id
+    assert rbody["plan"]["done_count"] == 1
+    assert rbody["plan_history"] == []
+
+
+def test_achievement_topic_inference_and_optional_proof(client):
+    from app.engine import infer_achievement_topics
+
+    # 58 реальных формулировок дипломов/сертификатов и ловушек на ложные срабатывания
+    cases = [
+        ("Призёр олимпиады по информатике", "olympiad", None, {"informatics_oge_ege", "algorithms", "olymp_practice"}, {"math_vi", "pedagogy_methods"}),
+        ("Призёр олимпиады по кибербезопасности", "olympiad", None, {"informatics_oge_ege", "olymp_practice"}, {"algorithms", "media_writing"}),
+        ("Победитель CTF по информационной безопасности", "olympiad", None, {"informatics_oge_ege", "olymp_practice"}, {"creative_portfolio"}),
+        ("Призёр олимпиады по криптографии и защите информации", "olympiad", None, {"informatics_oge_ege", "olymp_practice"}, set()),
+        ("Олимпиада по искусственному интеллекту", "olympiad", None, {"algorithms", "python_basics", "olymp_practice"}, {"creative_portfolio", "pedagogy_methods"}),
+        ("Курс по машинному обучению и нейросетям", "certificate", None, {"algorithms", "python_basics"}, {"olymp_practice", "creative_portfolio"}),
+        ("Курс Python в Т-Образовании", "certificate", None, {"python_basics"}, {"pedagogy_methods", "olymp_practice"}),
+        ("Курс по разработке микросервисов на Python", "certificate", None, {"python_basics"}, {"hospitality_service", "web_html_css_js"}),
+        ("Курс по разработке Telegram-бота на Python", "certificate", None, {"python_basics"}, {"media_writing"}),
+        ("Сертификат по аналитике данных в Excel и SQL", "certificate", None, {"python_basics", "sql_db", "finance_economics"}, {"algorithms"}),
+        ("Курс по базам данных PostgreSQL", "certificate", None, {"sql_db"}, {"python_basics"}),
+        ("Курс по Java и ООП", "certificate", None, {"oop_arch"}, {"web_html_css_js", "python_basics"}),
+        ("Курс по JavaScript и вёрстке", "certificate", None, {"web_html_css_js"}, {"oop_arch"}),
+        ("Курс React и TypeScript (фронтенд)", "certificate", None, {"react_frontend"}, {"python_basics"}),
+        ("Чемпионат Профессионалы по веб-технологиям", "olympiad", None, {"web_html_css_js"}, {"design_figma"}),
+        ("Курс по веб-дизайну в Figma", "certificate", None, {"design_figma"}, {"web_html_css_js"}),
+        ("Курс QA-инженер по тестированию ПО", "certificate", None, {"qa_testing"}, {"physics_engineering"}),
+        ("Онлайн-тестирование по истории России", "olympiad", None, {"social_studies_exam"}, {"qa_testing"}),
+        ("Курс по Git и GitHub", "certificate", None, {"git_workflow"}, set()),
+        ("Курс по Digital-маркетингу", "certificate", None, {"product_management"}, {"git_workflow", "media_writing"}),
+        ("Курс Python programming", "certificate", None, {"python_basics"}, {"media_writing"}),
+        ("Сертификат Academy HTML и CSS", "certificate", None, {"web_html_css_js"}, {"physics_engineering", "algorithms"}),
+        ("Олимпиада по программированию на C++", "olympiad", None, {"informatics_oge_ege", "algorithms", "olymp_practice"}, set()),
+        ("Олимпиада по спортивному программированию", "olympiad", None, {"algorithms", "olymp_practice"}, set()),
+        ("Призёр спортивной олимпиады", "olympiad", "Медицина и здравоохранение", {"bio_chem_med"}, {"algorithms", "informatics_oge_ege"}),
+        ("Олимпиадная математика", "certificate", None, {"math_vi"}, {"algorithms", "olymp_practice"}),
+        ("Олимпиада Физтех по физике", "olympiad", None, {"physics_engineering", "olymp_practice"}, {"math_vi"}),
+        ("Олимпиада Физтех", "olympiad", None, {"math_vi", "physics_engineering", "olymp_practice"}, set()),
+        ("Технокубок", "olympiad", None, {"informatics_oge_ege", "algorithms", "olymp_practice"}, set()),
+        ("Олимпиада НТО по робототехнике", "olympiad", None, {"physics_engineering", "olymp_practice"}, {"math_vi"}),
+        ("Олимпиада НТО", "olympiad", None, {"physics_engineering", "math_vi", "olymp_practice"}, set()),
+        ("Олимпиада по астрономии", "olympiad", None, {"physics_engineering", "olymp_practice"}, set()),
+        ("Олимпиада Санкт-Петербургского государственного университета по химии", "olympiad", None, {"bio_chem_med"}, {"social_studies_exam", "algorithms"}),
+        ("Диплом II степени по биологии", "olympiad", None, {"bio_chem_med"}, {"algorithms", "python_basics"}),
+        ("ВсОШ по экологии", "olympiad", None, {"bio_chem_med"}, {"social_studies_exam"}),
+        ("Олимпиада по финансовой грамотности", "olympiad", None, {"finance_economics"}, {"russian_exam"}),
+        ("Тотальный диктант по русскому языку", "olympiad", None, {"russian_exam"}, {"informatics_oge_ege"}),
+        ("Олимпиада по литературе", "olympiad", None, {"russian_exam"}, set()),
+        ("Всероссийская олимпиада по праву (Фемида)", "olympiad", None, {"social_studies_exam"}, {"product_management"}),
+        ("Кейс-чемпионат по управлению проектами", "olympiad", None, {"product_management"}, {"social_studies_exam"}),
+        ("Курс по продвижению в социальных сетях (SMM)", "certificate", None, {"product_management"}, {"child_psychology"}),
+        ("Сертификат 1С:Бухгалтерия", "certificate", None, {"finance_economics"}, set()),
+        ("Чистая архитектура кода на Kotlin", "certificate", None, {"oop_arch"}, {"arch_drafting"}),
+        ("Олимпиада по архитектуре и черчению", "olympiad", None, {"arch_drafting"}, {"oop_arch"}),
+        ("Курс AutoCAD и 3D-моделирования в Blender", "certificate", None, {"arch_drafting"}, {"oop_arch"}),
+        ("Олимпиада по истории искусств и МХК", "olympiad", None, {"social_studies_exam", "creative_portfolio"}, {"algorithms"}),
+        ("Олимпиада по физической культуре", "olympiad", "Медицина и здравоохранение", {"bio_chem_med"}, {"creative_portfolio", "physics_engineering"}),
+        ("Олимпиада по английскому языку (IELTS)", "olympiad", None, {"media_writing"}, set()),
+        ("Олимпиада по инфокоммуникационным технологиям", "olympiad", None, {"informatics_oge_ege", "olymp_practice"}, {"media_writing"}),
+        ("Конкурс «Учитель будущего» по педагогике", "olympiad", None, {"pedagogy_methods"}, set()),
+        ("Школа вожатых и детской психологии", "certificate", None, {"child_psychology"}, set()),
+        ("Научно-практическая конференция: защита проекта", "olympiad", None, {"public_speaking"}, set()),
+        ("Олимпиада по транспортной логистике", "olympiad", None, {"logistics_ops"}, set()),
+        ("Чемпионат по поварскому делу и кулинарии", "olympiad", None, {"hospitality_service"}, set()),
+        ("Победитель хакатона", "olympiad", None, {"github_portfolio", "product_management"}, set()),
+        ("Хакатон по Python", "olympiad", None, {"python_basics"}, {"product_management", "github_portfolio"}),
+        ("Грамота участника", "olympiad", "Ветеринария и работа с животными", {"bio_chem_med"}, {"python_basics"}),
+        ("Диплом конкурса", "certificate", "Психология и социальная поддержка", {"child_psychology"}, {"python_basics"}),
+    ]
+    for title, kind, industry, must_have, must_not_have in cases:
+        got = set(infer_achievement_topics(title, kind, industry))
+        assert must_have.issubset(got), f"{title!r}: ожидалось {must_have}, получено {got}"
+        assert got.isdisjoint(must_not_have), f"{title!r}: лишние темы {got & must_not_have} (получено {got})"
+
+    created = client.post("/api/profiles", json={
+        "role": "school",
+        "grade": 10,
+        "industry": "Инженерия, робототехника и производство",
+        "goal_mode": "vuz",
+        "city": "Москва",
+        "hours_per_week": 6,
+    }).json()
+    prof_id = created["profile"]["id"]
+    tok = created["token"]
+
+    # Диплом олимпиады БЕЗ номера принимается в портфолио со статусом pending, без авто-БВИ и с авто-темами
+    res = client.post(
+        f"/api/profiles/{prof_id}/achievements",
+        headers=auth(tok),
+        json={
+            "title": "Призёр регионального этапа по физике",
+            "kind": "olympiad",
+            "proof_url_or_code": "",
+            "covered_topic_slugs": [],
+        },
+    )
+    assert res.status_code == 200
+    ach = res.json()["achievement"]
+    assert ach["verification_status"] == "pending"
+    assert ach["bonus_points"] == 0
+    assert "physics_engineering" in ach["covered_topic_slugs"]
+
+    # И этот диплом сразу засчитывает тему в личном плане подготовки
+    prog_ids = [p["id"] for p in created["evaluation"]["recommended"][:1]]
+    if prog_ids:
+        built = client.post("/api/plans/build", headers=auth(tok), json={"profile_id": prof_id, "program_ids": prog_ids}).json()["plan"]
+        phys_steps = [s for s in built["steps"] if s["topic_slug"] == "physics_engineering"]
+        assert phys_steps and phys_steps[0]["status"] == "done"
+        assert phys_steps[0]["covered_by_achievement"] == "Призёр регионального этапа по физике"
+
+    # Сертификат без номера также засчитывает тему, а слишком короткий код отклоняется
+    cert = client.post(
+        f"/api/profiles/{prof_id}/achievements",
+        headers=auth(tok),
+        json={"title": "Курс Python в Т-Образовании", "kind": "certificate", "proof_url_or_code": "", "covered_topic_slugs": []},
+    ).json()["achievement"]
+    assert cert["verification_status"] == "pending"
+    assert cert["covered_topic_slugs"] == ["python_basics"]
+
+    short_code = client.post(
+        f"/api/profiles/{prof_id}/achievements",
+        headers=auth(tok),
+        json={"title": "Диплом по физике", "kind": "olympiad", "proof_url_or_code": "12", "covered_topic_slugs": []},
+    ).json()["achievement"]
+    assert short_code["verification_status"] == "rejected"
+
+    # Для GitHub пустая ссылка по-прежнему отклоняется
+    gh = client.post(
+        f"/api/profiles/{prof_id}/achievements",
+        headers=auth(tok),
+        json={"title": "Проект", "kind": "github", "proof_url_or_code": ""},
+    )
+    assert gh.status_code == 200
+    assert gh.json()["achievement"]["verification_status"] == "rejected"
+
+
+def test_guest_role_switch_7th_grade_vuz_college_at_vuz_and_account_role(client):
+    from app.directory import _is_college_at_vuz
+
+    # 1) Колледж при вузе определяется корректно (не путается с обычным колледжем)
+    assert _is_college_at_vuz("Ульяновский государственный технический университет", "college") is True
+    assert _is_college_at_vuz("Ульяновский профессионально-политехнический колледж", "college") is False
+    assert _is_college_at_vuz("Ульяновский государственный технический университет", "university") is False
+
+    # 2) Неавторизованный гость: родитель создаёт ребёнка, затем переключается на школьника — дети не утекают!
+    parent_res = client.post("/api/profiles", json={"role": "parent", "label": "Акакий", "grade": 7, "city": "Москва"})
+    assert parent_res.status_code == 200
+    parent_tok = parent_res.json()["token"]
+    assert len(parent_res.json()["profiles"]) == 1
+
+    school_res = client.post(
+        "/api/profiles",
+        headers=auth(parent_tok),
+        json={"role": "school", "label": "Мой маршрут", "grade": 7, "goal_mode": "vuz", "city": "Москва", "budget_rub": 0},
+    )
+    assert school_res.status_code == 200
+    school_body = school_res.json()
+    assert school_body["token"] is not None and school_body["token"] != parent_tok
+    assert all(p["role"] == "school" for p in school_body["profiles"])
+    # 7-классник с целью «в вуз» получает реальные вузовские / олимпиадные программы, не отсеиваясь по 10 классу
+    assert any(c["type"] in ("vuz_ege", "olympiad") for c in school_body["evaluation"]["recommended"])
+
+    # 3) Шаг gpa_audit персонализируется под указанный средний балл аттестата
+    high_gpa = client.post(
+        "/api/profiles",
+        json={"role": "school", "grade": 9, "goal_mode": "college", "city": "Москва", "gpa": 4.9, "budget_rub": 0},
+    ).json()
+    prog_id = high_gpa["evaluation"]["recommended"][0]["id"]
+    built = client.post(
+        "/api/plans/build",
+        headers=auth(high_gpa["token"]),
+        json={"profile_id": high_gpa["profile"]["id"], "program_ids": [prog_id]},
+    ).json()["plan"]
+    gpa_steps = [s for s in built["steps"] if s["topic_slug"] == "gpa_audit"]
+    if gpa_steps:
+        assert "4.90" in gpa_steps[0]["action_title"]
+        assert "Рассчитать" not in gpa_steps[0]["action_title"]
+
+    # 4) Авторизованный пользователь может сменить роль в Личном кабинете (school -> spo)
+    reg = client.post("/api/auth/register", json={
+        "email": "role-switch@example.org", "password": "test-password-123", "display_name": "Екатерина", "role": "school",
+    }).json()
+    upd = client.patch(
+        "/api/auth/me",
+        headers=auth(reg["token"]),
+        json={"role": "spo"},
+    )
+    assert upd.status_code == 200
+    assert upd.json()["user"]["role"] == "spo"
+    assert upd.json()["profiles"][0]["role"] == "spo"
+    assert upd.json()["profiles"][0]["grade"] is None

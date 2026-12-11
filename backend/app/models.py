@@ -1,4 +1,4 @@
-from datetime import UTC, datetime, date
+from datetime import UTC, datetime
 from sqlalchemy import (
     Column, Integer, String, Float, Boolean, DateTime, Date, Text, ForeignKey, Index, JSON, Table
 )
@@ -58,12 +58,19 @@ class Profile(Base):
     grade = Column(Integer, nullable=True)  # 5..11 for schoolkids
     fgos_code = Column(String(32), nullable=True)  # e.g. 09.02.07
     fgos_name = Column(String(200), nullable=True)
-    industry = Column(String(120), nullable=False, default="ИТ и связь")
+    industry = Column(String(120), nullable=False, default="Информационные технологии и разработка")
     target_profession = Column(String(120), nullable=True)
     goal_mode = Column(String(32), nullable=False, default="college")  # college | vuz | internship | combo
+    vuz_admission_track = Column(String(32), nullable=True)  # ege | olympiad | vi_spo | target | quota_grant | combo
     city = Column(String(120), nullable=False, default="Москва")
+    relocation_pref = Column(String(24), nullable=False, default="home")  # home | relocate | online
+    needs_dorm = Column(Boolean, nullable=False, default=False)
     format_pref = Column(String(64), nullable=False, default="Любой")
     gpa = Column(Float, nullable=True)  # 3.0..5.0
+    ege_subjects = Column(JSON, nullable=False, default=list)  # list[str]
+    mock_ege_score = Column(Integer, nullable=True)  # 0..310
+    paid_internship_only = Column(Boolean, nullable=False, default=False)
+    has_resume = Column(Boolean, nullable=False, default=False)
     budget_rub = Column(Integer, nullable=False, default=0)  # 0 = только бюджет/бесплатно
     hours_per_week = Column(Integer, nullable=False, default=5)
     target_year = Column(Integer, nullable=False, default=2027)
@@ -202,6 +209,7 @@ class UserPlan(Base):
     alert_message = Column(Text, nullable=True)
     overload_options = Column(JSON, nullable=False, default=list)
     shared_topics = Column(JSON, nullable=False, default=list)
+    archived_at = Column(DateTime, nullable=True)
     updated_at = Column(DateTime, default=utc_now, onupdate=utc_now)
 
     profile = relationship("Profile", back_populates="plans")

@@ -62,7 +62,7 @@ def create_session(
 
 class InvalidSession(HTTPException):
     def __init__(self, cookie=None):
-        super().__init__(401, "Сессия истекла. Войди снова.")
+        super().__init__(401, "Сессия истекла. Войдите снова.")
         self.cookie = cookie
 
 

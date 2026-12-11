@@ -8,12 +8,13 @@
 """
 import math
 import re
-from datetime import date, datetime, timedelta
-from typing import Any, Dict, List, Optional, Tuple
+from datetime import date, timedelta
+from typing import Any, Dict, List, Optional
 import certifi
 import httpx
 from sqlalchemy.orm import Session, joinedload
 
+from .catalog_data import normalize_industry
 from .models import (
     Profile, Program, ProgramRequirement, Topic, ActionTemplate,
     Achievement, UserPlan, PlanStep, User, ProgramSourceCheck, utc_now
@@ -29,6 +30,7 @@ def evaluate_programs(
     profile: Profile,
     include_rejected: bool = True,
     include_demo: bool = False,
+    include_directory: bool = True,
 ) -> Dict[str, Any]:
     """
     Оценивает все активные программы для профиля.
@@ -51,26 +53,47 @@ def evaluate_programs(
     )}
     today = _today()
 
-    # Учёт подтверждённых достижений профиля
+    # Учёт достижений и портфолио профиля (подтверждённые уменьшают нагрузку и повышают релевантность)
     verified_bonus_points = 0
     verified_topics = set()
+    verified_kinds = set()
+    pending_olympiads = 0
     if profile.id:
         achs = db.query(Achievement).filter(
             Achievement.profile_id == profile.id,
-            Achievement.verification_status == "verified",
         ).all()
         for a in achs:
-            verified_bonus_points += a.bonus_points or 0
-            for slug in (a.covered_topic_slugs or []):
-                verified_topics.add(slug)
+            if a.verification_status == "verified":
+                verified_bonus_points += a.bonus_points or 0
+                verified_kinds.add(a.kind)
+                for slug in (a.covered_topic_slugs or []):
+                    verified_topics.add(slug)
+            elif a.verification_status == "pending" and a.kind in ("olympiad", "certificate"):
+                # Дипломы и сертификаты сразу закрывают освоенные темы в личном плане подготовки,
+                # а официальные льготы (bonus_points / БВИ) не начисляются автоматически.
+                for slug in (a.covered_topic_slugs or []):
+                    verified_topics.add(slug)
+                if a.kind == "olympiad":
+                    pending_olympiads += 1
 
     recommended = []
     rejected = []
+    target_industry = normalize_industry(profile.industry) if profile.industry else None
+    vuz_track = getattr(profile, "vuz_admission_track", None)
+    relocation_pref = getattr(profile, "relocation_pref", None) or "home"
+    needs_dorm = bool(getattr(profile, "needs_dorm", False))
+    mock_ege_score = getattr(profile, "mock_ege_score", None)
+    ege_subjects = getattr(profile, "ege_subjects", None) or []
+    paid_internship_only = bool(getattr(profile, "paid_internship_only", False))
+
+    from .directory import resolve_russian_city
+    resolved_city, _ = resolve_russian_city(profile.city)
+    user_city_norm = (resolved_city or profile.city or "").lower()
 
     for prog in programs:
         if not include_demo and (prog.is_synthetic or prog.slug in ("college-moscow-commercial", "vuz-commercial-partner")):
             continue
-        if profile.industry and prog.industry != profile.industry:
+        if target_industry and normalize_industry(prog.industry) != target_industry:
             continue
         source_check = source_checks.get(prog.id)
         rejection_reasons: List[str] = []
@@ -82,49 +105,67 @@ def evaluate_programs(
             "college": {"college", "course", "olympiad"},
             "vuz": {"vuz_vi", "vuz_ege", "course", "olympiad"},
             "internship": {"internship", "course"},
-            "combo": {"vuz_vi", "vuz_ege", "internship"},
+            "combo": {"vuz_vi", "vuz_ege", "internship", "olympiad"} if vuz_track == "olympiad" else {"vuz_vi", "vuz_ege", "internship"},
         }
         if prog.type not in goal_types.get(profile.goal_mode, set()):
             rejection_reasons.append("Другая цель подготовки")
-        if profile.format_pref == "Онлайн" and not any(
-            x in f"{prog.format} {prog.city}".lower() for x in ("онлайн", "гибрид", "удалённо", "удаленно")
-        ):
-            rejection_reasons.append("У программы нет подтверждённого онлайн-формата")
+        fmt_blob = f"{prog.format} {prog.city}".lower()
+        is_remote_ok = any(x in fmt_blob for x in ("онлайн", "гибрид", "удалённо", "удаленно", "все регионы"))
+        if (profile.format_pref == "Онлайн" or relocation_pref == "online") and not is_remote_ok:
+            rejection_reasons.append("У программы нет онлайн-формата")
+        if profile.format_pref == "Гибрид" and not any(x in fmt_blob for x in ("гибрид", "онлайн", "удалённо", "удаленно")):
+            rejection_reasons.append("У программы только очный формат без гибрида")
         if profile.format_pref == "Очно" and "онлайн" in prog.format.lower() and "очно" not in prog.format.lower():
             rejection_reasons.append("Программа проходит онлайн")
-        if prog.type in ("college", "vuz_vi", "vuz_ege") and profile.target_year and prog.deadline_date.year != profile.target_year:
-            rejection_reasons.append(f"Условия относятся к кампании {prog.deadline_date.year} года")
+        if paid_internship_only and prog.type == "internship":
+            intern_blob = f"{prog.title} {prog.benefit_note} {prog.summary}".lower()
+            if any(w in intern_blob for w in ("без оплат", "неоплачива")):
+                rejection_reasons.append("Неоплачиваемая стажировка")
+            else:
+                fit_reasons.append("Оплачиваемая стажировка")
+        if prog.type in ("college", "vuz_vi", "vuz_ege") and profile.target_year:
+            if prog.deadline_date.year > profile.target_year:
+                rejection_reasons.append(f"Приём по этим условиям откроется в {prog.deadline_date.year} году")
+            elif prog.deadline_date.year < profile.target_year:
+                warnings.append(
+                    f"Показаны актуальные условия {prog.deadline_date.year} года — правила на {profile.target_year} год уточнит приёмная комиссия"
+                )
 
         # 2. Фильтр роли и класса
-        eff_role = "school" if profile.role == "parent" else profile.role
+        eff_role = ("spo" if profile.grade is None else "school") if profile.role == "parent" else profile.role
         if prog.allowed_roles and eff_role not in prog.allowed_roles:
-            role_ru = "школьников" if "school" in prog.allowed_roles else "студентов СПО"
+            role_ru = "школьников" if "school" in prog.allowed_roles else "студентов колледжей"
             rejection_reasons.append(f"Программа предназначена для {role_ru}")
         if eff_role == "school" and profile.grade is not None:
             if prog.min_grade is not None and profile.grade < prog.min_grade:
-                rejection_reasons.append(f"Доступно с {prog.min_grade} класса (сейчас {profile.grade} класс)")
+                if profile.goal_mode == "vuz" and prog.type in ("vuz_ege", "olympiad"):
+                    warnings.append(
+                        f"Ранняя подготовка к поступлению в вуз после 11 класса (основной отбор с {prog.min_grade} класса)"
+                    )
+                else:
+                    rejection_reasons.append(f"Доступно с {prog.min_grade} класса (сейчас {profile.grade} класс)")
             if prog.max_grade is not None and profile.grade > prog.max_grade:
                 rejection_reasons.append(f"Доступно до {prog.max_grade} класса (сейчас {profile.grade} класс)")
 
-        # 3. Проверка профильности ФГОС СПО -> ВИ вуза
+        # 3. Проверка профильности специальности колледжа -> внутренние экзамены вуза
         fgos_match_status = "not_applicable"
         if eff_role == "spo" and prog.type == "vuz_vi":
             if profile.fgos_code and prog.allowed_fgos:
                 if profile.fgos_code in prog.allowed_fgos:
                     fgos_match_status = "direct_vi"
                     score += 20
-                    fit_reasons.append(f"Профильный код ФГОС {profile.fgos_code} — доступны внутренние испытания без ЕГЭ")
+                    fit_reasons.append(f"Специальность {profile.fgos_code} профильная — можно поступать без ЕГЭ")
                 else:
                     fgos_match_status = "ege_required"
                     rejection_reasons.append(
-                        f"Код СПО {profile.fgos_code} не входит в профильный перечень ВИ ({', '.join(prog.allowed_fgos)}); нужен трек через ЕГЭ"
+                        f"Специальность {profile.fgos_code} не входит в профильный список вуза ({', '.join(prog.allowed_fgos)}) — подойдёт поступление по ЕГЭ"
                     )
             else:
                 fgos_match_status = "needs_check"
-                rejection_reasons.append("Право на внутренние испытания пока не подтверждено. Проверьте перечень ФГОС или выберите маршрут через ЕГЭ.")
+                rejection_reasons.append("Нужно указать специальность в колледже, чтобы проверить поступление без ЕГЭ, либо выбрать путь через ЕГЭ.")
         elif eff_role == "spo" and prog.type == "vuz_ege":
             fgos_match_status = "ege_backup"
-            fit_reasons.append("Универсальный запасной маршрут через ЕГЭ / олимпиады (не зависит от кода ФГОС)")
+            fit_reasons.append("Универсальный путь через ЕГЭ или олимпиады — подходит после любой специальности колледжа")
 
         # 4. Фильтр бюджета
         if prog.annual_cost_rub > (profile.budget_rub or 0):
@@ -161,12 +202,46 @@ def evaluate_programs(
             elif gap > 0.1:
                 budget_chance = "Средний (нужно подтянуть)"
                 warnings.append(f"До проходного ориентира {prog.min_gpa:.2f} не хватает {gap:.2f} балла")
-            else:
+            elif gap > -0.15:
                 budget_chance = "На уровне ориентира"
                 score += 10
                 fit_reasons.append(f"Средний балл {profile.gpa:.2f} проходит ориентир ({prog.min_gpa:.2f})")
+            else:
+                budget_chance = "Высокий"
+                score += 14
+                fit_reasons.append(f"Средний балл {profile.gpa:.2f} заметно выше ориентира ({prog.min_gpa:.2f})")
         if prog.is_synthetic and prog.min_exam_score is not None and verified_bonus_points:
             fit_reasons.append(f"Демо: портфолио добавляет до {min(verified_bonus_points, 10)} баллов")
+
+        # 6.0 Проверка примерного балла пробников ЕГЭ (для поступления в вуз)
+        if prog.type in ("vuz_ege", "vuz_vi") and prog.min_exam_score is not None and mock_ege_score is not None:
+            eff_score = mock_ege_score + min(verified_bonus_points, 10)
+            diff = prog.min_exam_score - eff_score
+            if diff <= 0:
+                budget_chance = "Высокий"
+                score += 14
+                fit_reasons.append(f"Балл пробников ({eff_score}) покрывает ориентир ({prog.min_exam_score})")
+            elif diff <= 35:
+                budget_chance = "Средний (нужно подтянуть)"
+                score += 6
+                warnings.append(f"До ориентира {prog.min_exam_score} баллов не хватает ~{diff} баллов")
+            else:
+                budget_chance = "Низкий"
+                warnings.append(f"Нужно добрать ~{diff} баллов ЕГЭ или усилить портфолио")
+        if prog.type in ("vuz_ege", "vuz_vi") and ege_subjects:
+            fit_reasons.append(f"Выбранные предметы ЕГЭ: {', '.join(ege_subjects[:3])}")
+
+        # 6.1 Учёт портфолио и достижений при подборе вариантов
+        covered_for_prog = [r.topic.title for r in prog.requirements if r.topic.slug in verified_topics]
+        if covered_for_prog:
+            score += min(18, 6 * len(covered_for_prog))
+            fit_reasons.append(f"Портфолио уже закрывает: {', '.join(covered_for_prog[:2])}")
+        if "github" in verified_kinds and prog.type in ("internship", "vuz_vi", "vuz_ege"):
+            score += 6
+            if not covered_for_prog:
+                fit_reasons.append("Подтверждённый проект на GitHub усиливает портфолио")
+        if pending_olympiads and prog.type in ("vuz_ege", "vuz_vi", "olympiad"):
+            warnings.append("Льготы и доп. баллы по диплому олимпиады подтверждает приёмная комиссия вуза")
 
         # 7. Реалистичность по часам в неделю
         req_hours_total = sum(
@@ -184,7 +259,7 @@ def evaluate_programs(
 
         # 8. География и формат (мягкий скоринг + строгие объяснения)
         same_city = (
-            prog.city.lower() == (profile.city or "").lower()
+            prog.city.lower() == user_city_norm
             or "онлайн" in prog.city.lower()
             or "удалённо" in prog.format.lower()
         )
@@ -192,17 +267,59 @@ def evaluate_programs(
             score += 10
             if "удалённо" in prog.format.lower() or "онлайн" in prog.city.lower():
                 fit_reasons.append("Доступно онлайн из любого города")
-            elif profile.city:
-                fit_reasons.append(f"В твоём городе ({profile.city}) — без расходов на переезд")
+            elif resolved_city or profile.city:
+                fit_reasons.append(f"В вашем городе ({resolved_city or profile.city}) — без расходов на переезд")
 
         # 9. Интересы — СТРОГО только если пользователь их реально заполнил!
         if profile.interests:
-            if prog.industry == "ИТ и связь" and any(x in profile.interests for x in ("Технический", "Аналитический")):
+            joined_interests = " ".join(profile.interests).lower()
+            prog_ind_norm = normalize_industry(prog.industry)
+            if (
+                (prog_ind_norm == "Информационные технологии и разработка" and any(k in joined_interests for k in ("техническ", "аналитическ", "программир", "математик")))
+                or (prog_ind_norm == "Педагогика и образование" and any(k in joined_interests for k in ("социальн", "обучен", "педагог")))
+                or (prog_ind_norm == "Дизайн и цифровые медиа" and any(k in joined_interests for k in ("артистич", "дизайн", "визуальн")))
+                or (prog_ind_norm == "Экономика, финансы и бизнес-аналитика" and any(k in joined_interests for k in ("аналитич", "финанс", "математик", "бизнес")))
+                or (prog_ind_norm == "Медицина и здравоохранение" and any(k in joined_interests for k in ("медицин", "биолог", "здоров")))
+            ):
                 score += 8
-                fit_reasons.append(f"По результатам теста: {', '.join(profile.interests)}")
-            elif prog.industry == "Педагогика" and "Социальный" in profile.interests:
-                score += 8
-                fit_reasons.append("По результатам теста: Социальный профиль")
+                fit_reasons.append(f"По вашим интересам: {', '.join(profile.interests[:2])}")
+
+        # 10. Способ поступления в вуз (ЕГЭ, олимпиады, ВИ после СПО, целевое, квоты/гранты, комбо)
+        if profile.goal_mode in ("vuz", "combo") and vuz_track:
+            text_blob = f"{prog.title} {prog.benefit_note} {prog.summary}".lower()
+            if vuz_track == "ege":
+                if prog.type == "vuz_ege":
+                    score += 14
+                    fit_reasons.append("Подходит для поступления по результатам ЕГЭ")
+                elif prog.type == "vuz_vi":
+                    fit_reasons.append("Доступен альтернативный путь без ЕГЭ — внутренние испытания вуза")
+            elif vuz_track == "olympiad":
+                if prog.type == "olympiad":
+                    score += 22
+                    fit_reasons.append("Перечневая олимпиада для льготы БВИ или 100 баллов")
+                elif prog.type in ("vuz_ege", "vuz_vi") and any(w in text_blob for w in ("олимпиад", "бви")):
+                    score += 14
+                    fit_reasons.append("Принимает дипломы олимпиад (БВИ или 100 баллов)")
+            elif vuz_track == "vi_spo":
+                if prog.type == "vuz_vi":
+                    score += 18
+                    fit_reasons.append("Соответствует выбранному способу: внутренние испытания после колледжа")
+                elif eff_role == "school" and prog.type == "vuz_ege":
+                    warnings.append("Внутренние испытания после колледжа доступны выпускникам СПО; для школьников основной путь — ЕГЭ или олимпиады")
+            elif vuz_track == "target":
+                if "целев" in text_blob:
+                    score += 18
+                    fit_reasons.append("Есть целевая квота по договору с работодателем")
+                elif prog.type in ("vuz_ege", "vuz_vi"):
+                    warnings.append("Проверьте предложения по целевому обучению на портале «Работа России»")
+            elif vuz_track == "quota_grant":
+                if any(w in text_blob for w in ("грант", "скидк", "квот", "договор")) or prog.annual_cost_rub > 0:
+                    score += 14
+                    fit_reasons.append("Учитывает поступление по квоте, гранту или договору")
+            elif vuz_track == "combo":
+                if prog.type in ("vuz_ege", "vuz_vi", "olympiad"):
+                    score += 10
+                    fit_reasons.append("Подходит для комбинированного маршрута с запасным вариантом")
 
         # Приоритет для goal_mode
         if profile.goal_mode == "college" and prog.type in ("college", "course", "olympiad"):
@@ -218,9 +335,16 @@ def evaluate_programs(
             score += 6  # Чтобы стенд Сириус-Тех был удобно виден в топе у СПО
 
         # Полная стоимость владения за год (для роли Родитель)
-        living_cost = 0 if same_city and ("онлайн" in prog.city.lower() or "удалённо" in prog.format.lower()) else (
-            int(prog.living_cost_10m_rub * 0.45) if same_city else prog.living_cost_10m_rub
-        )
+        is_online_prog = "онлайн" in prog.city.lower() or "удалённо" in prog.format.lower()
+        if same_city and is_online_prog:
+            living_cost = 0
+        elif same_city:
+            living_cost = int(prog.living_cost_10m_rub * 0.45)
+        elif relocation_pref == "relocate" and needs_dorm:
+            living_cost = int(prog.living_cost_10m_rub * 0.65)
+            fit_reasons.insert(0, "Учтено проживание в общежитии при переезде")
+        else:
+            living_cost = prog.living_cost_10m_rub
         tco_year_rub = prog.annual_cost_rub + living_cost
 
         # Этичность: бесплатные/бюджетные никогда не занижаются ради партнёрских
@@ -260,7 +384,7 @@ def evaluate_programs(
             "is_tbank_eco": prog.is_tbank_eco,
             "feasible": len(rejection_reasons) == 0,
             "score": score,
-            "fit_reasons": fit_reasons[:4] if fit_reasons else ["Базовое соответствие выбранному этапу обучения"],
+            "fit_reasons": fit_reasons[:5] if fit_reasons else ["Базовое соответствие выбранному этапу обучения"],
             "warnings": warnings,
             "rejection_reasons": rejection_reasons,
             "topics": [
@@ -287,11 +411,21 @@ def evaluate_programs(
     # Подсчёт пересечения тем для топ-2 рекомендованных (быстрый превью для сравнения стратегий)
     shared_preview = compute_shared_topics_preview(recommended[:2])
 
+    city_directory = None
+    if include_directory:
+        from .directory import aggregate_city_opportunities
+        city_directory = aggregate_city_opportunities(
+            db, profile.city, target_industry, profile.goal_mode,
+            paid_only=paid_internship_only,
+            online_only=(relocation_pref == "online"),
+        )
+
     return {
         "recommended": recommended,
         "rejected": rejected if include_rejected else [],
         "shared_preview": shared_preview,
         "verified_bonus_points": verified_bonus_points,
+        "city_directory": city_directory,
     }
 
 
@@ -355,7 +489,7 @@ def build_or_recalculate_plan(
     )
     if not programs:
         # Фолбэк: подбираем топ-2 подходящие программы
-        ev = evaluate_programs(db, profile, include_rejected=False)
+        ev = evaluate_programs(db, profile, include_rejected=False, include_directory=False)
         fallback_ids = [c["id"] for c in ev["recommended"][:2]]
         programs = (
             db.query(Program)
@@ -366,12 +500,12 @@ def build_or_recalculate_plan(
         program_ids = [p.id for p in programs]
 
     db.query(Profile.id).filter(Profile.id == profile.id).with_for_update().scalar()
-    # Load the current steps after acquiring the profile lock.
+    # Load the current active (non-archived) plan after acquiring the profile lock.
     plan = (
         db.query(UserPlan)
         .options(joinedload(UserPlan.steps))
         .populate_existing()
-        .filter(UserPlan.profile_id == profile.id)
+        .filter(UserPlan.profile_id == profile.id, UserPlan.archived_at.is_(None))
         .order_by(UserPlan.id.desc())
         .first()
     )
@@ -386,15 +520,17 @@ def build_or_recalculate_plan(
         db.add(plan)
         db.flush()
 
-    # Проверяем подтверждённые достижения профиля
+    # Достижения, которые закрывают темы в личном плане подготовки:
+    # подтверждённые проекты + добавленные пользователем дипломы и сертификаты (без авто-БВИ)
     verified_ach_by_topic: Dict[str, str] = {}
     achs = db.query(Achievement).filter(
         Achievement.profile_id == profile.id,
-        Achievement.verification_status == "verified",
+        Achievement.verification_status != "rejected",
     ).all()
     for a in achs:
-        for slug in (a.covered_topic_slugs or []):
-            verified_ach_by_topic[slug] = a.title
+        if a.verification_status == "verified" or a.kind in ("olympiad", "certificate"):
+            for slug in (a.covered_topic_slugs or []):
+                verified_ach_by_topic[slug] = a.title
 
     # Предзагружаем ActionTemplates по topic_id
     actions_by_topic: Dict[int, ActionTemplate] = {}
@@ -434,6 +570,25 @@ def build_or_recalculate_plan(
                     entry["earliest_deadline"] = prog.deadline_date
                 if t.slug in added_set:
                     entry["added_by_rule_change"] = True
+
+    # Для стажировок учитываем наличие готового резюме: если его нет — добавляем шаг подготовки резюме, если есть — зачитываем
+    has_internship_target = profile.goal_mode in ("internship", "combo") or any(p.type == "internship" for p in programs)
+    if has_internship_target:
+        if getattr(profile, "has_resume", False):
+            verified_ach_by_topic.setdefault("interview_prep", "Резюме уже готово")
+        elif "interview_prep" not in merged:
+            resume_topic = db.query(Topic).filter(Topic.slug == "interview_prep").first()
+            if resume_topic:
+                merged["interview_prep"] = {
+                    "topic": resume_topic,
+                    "hours": resume_topic.base_hours,
+                    "is_mandatory": True,
+                    "program_ids": [programs[0].id] if programs else [],
+                    "program_titles": [programs[0].institution] if programs else ["Подготовка к стажировке"],
+                    "earliest_deadline": earliest_deadline or (today + timedelta(days=90)),
+                    "added_by_rule_change": False,
+                }
+                total_separate_hours += resume_topic.base_hours
 
     # Если у пользователя были выполненные шаги по темам, которых нет в новой выборке — всё равно сохраняем их прогресс!
     preserved_extra_done: List[dict] = []
@@ -486,13 +641,34 @@ def build_or_recalculate_plan(
         ach_title = verified_ach_by_topic.get(slug) or (
             done_by_topic_slug[slug].covered_by_achievement if slug in done_by_topic_slug else None
         )
+        action_title = act.title if act else f"Изучить тему «{t.title}»"
+        deliverable = act.deliverable if act else t.description
+        if t.slug == "gpa_audit":
+            if profile.gpa is not None and profile.gpa >= 4.7:
+                action_title = f"Удержать средний балл аттестата ({profile.gpa:.2f}) и собрать документы"
+                deliverable = (
+                    f"Ваш текущий балл {profile.gpa:.2f} уже конкурентный для бюджета. "
+                    "Важно сохранить оценки до конца года и заранее подготовить пакет документов для подачи."
+                )
+            elif profile.gpa is not None:
+                action_title = f"Подтянуть средний балл аттестата (сейчас {profile.gpa:.2f}) и собрать документы"
+                deliverable = (
+                    "При поступлении в колледж конкурс идёт по среднему баллу аттестата. "
+                    "Выберите 2–3 предмета, где проще всего улучшить итоговую оценку, и заранее соберите документы."
+                )
+            else:
+                action_title = "Проверить средний балл аттестата и собрать документы для подачи"
+                deliverable = (
+                    "Посчитайте текущий средний балл по оценкам, сравните его с проходным ориентиром "
+                    "выбранных колледжей и подготовьте документы."
+                )
         item = {
             "topic_id": t.id,
             "topic_slug": t.slug,
             "topic_title": t.title,
-            "action_title": act.title if act else f"Изучить тему «{t.title}»",
+            "action_title": action_title,
             "action_type": act.action_type if act else "practice",
-            "deliverable": act.deliverable if act else t.description,
+            "deliverable": deliverable,
             "action_url": act.url if act else "",
             "is_tbank_eco": act.is_tbank_eco if act else False,
             "program_ids": entry["program_ids"],
@@ -555,7 +731,7 @@ def build_or_recalculate_plan(
     plan_status = "overload" if mandatory_finish > 0 else "ok"
     overload_options = []
     if plan_status == "overload":
-        eligible = evaluate_programs(db, profile, include_rejected=False)["recommended"]
+        eligible = evaluate_programs(db, profile, include_rejected=False, include_directory=False)["recommended"]
         eligible_by_id = {p["id"]: p for p in eligible}
         if len(programs) > 1:
             primary = next((p for p in programs if p.id in eligible_by_id), None)
@@ -628,8 +804,8 @@ def build_or_recalculate_plan(
                 f"(доступно {weeks_available} нед.)."
             )
     elif trigger_reason == "achievement_added":
-        plan.alert_title = "Новое достижение учтено в маршруте"
-        plan.alert_message = "Подтверждённые навыки зачтены в плане."
+        plan.alert_title = "Достижение учтено в плане"
+        plan.alert_message = "Освоенные темы отмечены выполненными — план пересчитан."
     elif trigger_reason == "goals_changed":
         plan.alert_title = None
         plan.alert_message = None
@@ -642,20 +818,247 @@ def build_or_recalculate_plan(
     return plan
 
 
-async def verify_achievement_ib(kind: str, proof_url_or_code: str, requested_topics: List[str]) -> dict:
+# Детерминированные правила автоопределения тем по названию диплома или сертификата.
+# Каждое правило: (topic_slug, (подстроки_корней, ...), (короткие_слова_с_границами, ...)).
+# Уровень 1 — явные предметы, технологии и компетенции (высший приоритет).
+ACHIEVEMENT_TOPIC_RULES: list[tuple[str, tuple[str, ...], tuple[str, ...]]] = [
+    ("informatics_oge_ege", (
+        "информатик", "инфокоммуникац", "информационн", "кибербезопасн", "защита информац",
+        "защите информац", "инфобез", "пентест", "криптограф", "программирован",
+        "сетевое администр", "сетевому администр", "системное администр", "системному администр",
+        "сисадмин", "компьютерн сет", "компьютерных сет", "компьютерным сет", "linux", "devops",
+    ), ("икт", "иб", "ctf")),
+    ("algorithms", (
+        "алгоритм", "структур данных", "структуры данных", "структурам данных",
+        "спортивное программиров", "спортивному программиров", "спортивного программиров",
+        "олимпиадное программиров", "олимпиадному программиров", "олимпиадного программиров",
+        "информатик", "искусственный интел", "искусственному интел", "искусственного интел",
+        "искусственным интел", "машинное обучен", "машинному обучен", "машинного обучен",
+        "machine learning", "глубокое обучен", "deep learning", "нейросет", "data science",
+        "big data", "всош по инф", "высшая проба по инф", "c++", "с++",
+    ), ("icpc", "ioi", "ии", "ml", "ai")),
+    ("python_basics", (
+        "python", "питон", "django", "fastapi", "flask", "pandas", "numpy",
+        "telegram-бот", "телеграм-бот", "телеграм бот", "telegram бот",
+        "искусственный интел", "искусственному интел", "искусственного интел", "искусственным интел",
+        "машинное обучен", "машинному обучен", "машинного обучен", "machine learning",
+        "глубокое обучен", "deep learning", "нейросет", "data science",
+        "анализ данн", "анализу данн", "анализа данн", "аналитика данн", "аналитике данн",
+    ), ("ии", "ml", "ai")),
+    ("oop_arch", (
+        "kotlin", "swift", "golang", "на go", "по go", "язык go", "языку go", "курс go",
+        "unity", "unreal", "геймдев", "разработка игр", "разработке игр",
+        "мобильная разработ", "мобильной разработ", "мобильных приложен", "мобильные приложен",
+        "android", "flutter", "бэкенд", "backend",
+        "архитектура кода", "архитектуре кода", "чистая архитектура", "чистой архитектуре",
+        "архитектура программ", "архитектуре программ", "архитектура систем", "архитектура приложен",
+        "программная инженер", "программной инженер", "паттерн", "c#", "с#",
+    ), ("java", "ооп", "ios")),
+    ("sql_db", (
+        "база данн", "базы данн", "базе данн", "баз данн", "базам данн", "базами данн",
+        "postgresql", "postgres", "mysql", "sqlite", "субд", "clickhouse", "mongodb", "nosql",
+    ), ("sql",)),
+    ("react_frontend", ("react", "typescript", "фронтенд", "frontend", "next.js", "nextjs", "vue.js", "angular", "svelte"), ("vue",)),
+    ("web_html_css_js", (
+        "веб-разработ", "веб разработ", "веб-технолог", "веб технолог", "веб-программир",
+        "web-разработ", "web разработ", "web-технолог", "web технолог", "web dev",
+        "html", "css", "javascript", "верстк", "создание сайт", "созданию сайт",
+        "разработка сайт", "разработке сайт", "веб-сайт", "вебсайт", "tilda", "тильд", "wordpress",
+    ), ("js",)),
+    ("qa_testing", (
+        "тестирование программ", "тестированию программ", "тестирования программ",
+        "тестирование приложен", "тестированию приложен", "тестирование веб",
+        "тестирование api", "тестирование сайт",
+        "ручное тестирован", "ручному тестирован", "автоматизированное тестирован",
+        "тестировщик", "pytest", "selenium", "playwright", "автотест",
+        "баг-репорт", "обеспечение качества",
+    ), ("qa",)),
+    ("git_workflow", (
+        "github", "gitlab", "контроль версий", "контролю версий",
+        "системы контроля версий", "системам контроля версий",
+    ), ("git",)),
+    ("math_vi", (
+        "математик", "алгебр", "геометр", "комбинаторик", "дискретн",
+        "матанализ", "теория вероятн", "теории вероятн", "тригонометр",
+    ), ("оммо", "ммо", "омм", "матан")),
+    ("physics_engineering", (
+        "физик", "механик", "робототехн", "мехатроник", "электроник", "схемотехн",
+        "инженерн", "по инженери", "энергетик", "электроэнерг", "теплоэнерг",
+        "астроном", "электротехн", "радиотехн", "автоматизац", "arduino", "ардуино",
+        "беспилотн", "дрон", "3d-печат", "3d печат", "сапр", "компас-3d", "solidworks",
+        "машиностроен", "приборостроен", "авиамодел", "ракетомодел", "судомодел",
+        "металлург", "нефтегаз", "фрезер", "токарн", "сварочн", "электромонтаж",
+    ), ("бпла", "cad", "чпу", "iot")),
+    ("bio_chem_med", (
+        "биолог", "хими", "медицин", "анатом", "генет", "биотехнолог", "биоинженер",
+        "эколог", "ветеринар", "фармац", "зоолог", "ботаник", "географ", "естествознан",
+        "сестринск", "микробиолог", "физиолог", "гистолог", "лечебн", "стоматолог", "педиатр", "кинолог", "агроном",
+    ), ()),
+    ("russian_exam", (
+        "русск", "литератур", "филолог", "сочинен", "орфограф", "пунктуац", "диктант", "словесност", "живая классик",
+    ), ()),
+    ("social_studies_exam", (
+        "обществознан", "правовед", "правовая", "правовой", "правовые", "правовых",
+        "юриспруд", "юрист", "юридическ", "истори", "политолог", "социолог", "философ",
+        "государствовед", "государственное прав", "государственному прав",
+        "теория государств", "теории государств", "конституц",
+        "международн отношен", "международных отношен", "международным отношен",
+    ), ("право", "праву", "права", "праве", "правом")),
+    ("finance_economics", (
+        "экономик", "экономическ", "финанс", "финтех", "бухгалт", "налог", "аудит",
+        "бизнес-аналит", "бизнес аналит", "excel", "power bi", "инвестиц", "предпринимат", "банковск",
+    ), ("1с", "1c")),
+    ("product_management", (
+        "менеджмент", "управлен", "маркетинг", "продакт", "продуктов менедж",
+        "продуктовая аналит", "продуктовой аналит", "продуктовые метрик",
+        "стартап", "кейс-чемпионат", "кейс чемпионат", "реклам", "брендинг",
+        "таргет", "социальных сет", "соцсет", "бизнес-план",
+    ), ("hr", "smm")),
+    ("design_figma", (
+        "дизайн", "figma", "фигм", "интерфейс", "типографик", "графическ",
+        "иллюстрац", "моушн", "photoshop", "фотошоп", "illustrator", "after effects",
+        "геймдизайн", "инфографик", "coreldraw",
+    ), ("ux", "ui")),
+    ("creative_portfolio", (
+        "творческ", "рисун", "живопис", "композиц", "художеств", "искусствовед",
+        "музык", "театр", "кино", "фотограф", "видеомонтаж", "premiere",
+        "культуролог", "вокал", "хореограф", "актерск", "режиссур", "скульптур", "анимац", "мультипликац",
+    ), ("мхк", "искусство", "искусства", "искусству", "искусством", "искусстве", "искусств")),
+    ("arch_drafting", (
+        "черчен", "строительств", "градостроит", "autocad", "автокад", "blender", "блендер",
+        "3d-модел", "3d модел", "3d-график", "3d график", "revit", "archicad",
+        "архитектурн", "архитектор", "по архитектуре", "архитектура здан", "архитектура город",
+        "интерьер", "начертательн",
+    ), ("bim", "3d")),
+    ("media_writing", (
+        "журналист", "медиа", "английск", "немецк", "французск", "китайск", "испанск",
+        "итальянск", "японск", "корейск", "иностранн", "лингвист", "перевод", "редактур",
+        "копирайт", "связи с общественн", "связям с общественн", "издательск", "блогинг", "телевиден", "ielts", "toefl",
+    ), ("pr",)),
+    ("pedagogy_methods", (
+        "педагогик", "педагогическ", "учител", "преподаван", "преподавател",
+        "методика преподаван", "методике преподаван", "методика обучен", "методике обучен",
+        "наставнич", "логопед", "дефектолог", "дошкольн", "воспитател", "тьютор",
+    ), ()),
+    ("child_psychology", (
+        "психолог", "вожат", "волонтер", "социальная работ", "социальной работ",
+        "социальная педагогик", "социальной педагогик", "социальная поддержк", "социальной поддержк",
+        "профориент", "конфликтолог",
+    ), ()),
+    ("public_speaking", (
+        "оратор", "дебат", "конференц", "выступлен", "презентац",
+        "защита проект", "защите проект", "защита работ", "защите работ",
+        "научно-практическ", "публичн реч", "публичной реч", "риторик",
+    ), ()),
+    ("logistics_ops", (
+        "логистик", "транспорт", "перевозк", "цепи поставок", "цепям поставок",
+        "складск", "таможен", "железнодорожн", "автомобильн", "авиационн", "судовожден", "автомехан",
+    ), ()),
+    ("hospitality_service", (
+        "туризм", "туристическ", "гостеприимств", "кулинар", "повар", "кондитер",
+        "клиентский сервис", "клиентскому сервис", "сфера сервис", "сфере сервис",
+        "гостинич", "отель", "ресторан", "гастроном", "экскурсовод", "экскурсион",
+    ), ()),
+    ("interview_prep", ("резюме", "собеседован", "карьер", "трудоустройств"), ()),
+]
+
+# Уровень 2 — известные профильные олимпиады и конкурсы, если в названии не указан предмет.
+OLYMPIAD_BRAND_RULES: list[tuple[tuple[str, ...], list[str]]] = [
+    (("технокубок", "иннополис open", "когнитивные технологии", "иоип"), ["informatics_oge_ege", "algorithms", "olymp_practice"]),
+    (("физтех",), ["math_vi", "physics_engineering", "olymp_practice"]),
+    (("турнир ломоносова", "турнир городов", "шаг в будущее"), ["math_vi", "olymp_practice"]),
+    (("росатом", "олимпиада нто", "олимпиада нти", "национальная технологическая олимпиада"), ["physics_engineering", "math_vi", "olymp_practice"]),
+    (("фемида", "кутафин"), ["social_studies_exam"]),
+    (("кондратьев", "миссия выполнима"), ["finance_economics"]),
+    (("хакатон",), ["github_portfolio", "product_management"]),
+]
+
+INDUSTRY_FALLBACK_TOPICS: dict[str, list[str]] = {
+    "Информационные технологии и разработка": ["informatics_oge_ege", "algorithms"],
+    "Инженерия, робототехника и производство": ["physics_engineering"],
+    "Дизайн и цифровые медиа": ["design_figma", "creative_portfolio"],
+    "Экономика, финансы и бизнес-аналитика": ["finance_economics"],
+    "Управление проектами и маркетинг": ["product_management"],
+    "Педагогика и образование": ["pedagogy_methods"],
+    "Медицина и здравоохранение": ["bio_chem_med"],
+    "Психология и социальная поддержка": ["child_psychology"],
+    "Юриспруденция и право": ["social_studies_exam"],
+    "Архитектура и строительство": ["arch_drafting"],
+    "Транспорт и логистика": ["logistics_ops"],
+    "Наука, биотехнологии и экология": ["bio_chem_med"],
+    "Журналистика, коммуникации и иностранные языки": ["media_writing"],
+    "Искусство, культура и креативные индустрии": ["creative_portfolio"],
+    "Туризм, гостеприимство и кулинария": ["hospitality_service"],
+    "Ветеринария и работа с животными": ["bio_chem_med"],
+}
+
+
+def _has_exact_word(text: str, word: str) -> bool:
+    return bool(re.search(rf"(?<![0-9a-zа-яё]){re.escape(word)}(?![0-9a-zа-яё])", text))
+
+
+def infer_achievement_topics(title: str, kind: str = "olympiad", industry: Optional[str] = None) -> List[str]:
+    """Детерминированно определяет закрываемые темы плана по названию диплома или сертификата."""
+    raw = (title or "").strip()
+    text = raw.lower().replace("ё", "е")
+    matched: List[str] = []
+
+    if text:
+        # 1) Явные предметы, технологии и компетенции
+        for slug, substrings, exact_words in ACHIEVEMENT_TOPIC_RULES:
+            hit = any(kw in text for kw in substrings) or any(_has_exact_word(text, w) for w in exact_words)
+            if not hit and slug == "qa_testing" and re.search(r"(?:тестирован\w*|качества)\s+ПО(?![0-9A-Za-zА-Яа-яЁё])", raw):
+                hit = True
+            if hit:
+                if slug not in matched:
+                    matched.append(slug)
+            if len(matched) >= 3:
+                break
+
+        # 2) Если предмет не указан явно, проверяем узнаваемые профильные олимпиады («Технокубок», «Физтех», «Фемида»...)
+        if not matched:
+            for brands, slugs in OLYMPIAD_BRAND_RULES:
+                if any(b in text for b in brands):
+                    matched.extend(slugs)
+                    break
+
+    # Для олимпиады по техническому/математическому профилю добавляем практику олимпиадных задач
+    if kind == "olympiad" and "olymp_practice" not in matched:
+        if any(s in matched for s in ("informatics_oge_ege", "algorithms", "math_vi", "physics_engineering")):
+            if len(matched) < 3:
+                matched.append("olymp_practice")
+        elif not matched and industry:
+            norm = normalize_industry(industry)
+            matched.extend(INDUSTRY_FALLBACK_TOPICS.get(norm, ["olymp_practice"]))
+    elif not matched and industry:
+        norm = normalize_industry(industry)
+        matched.extend(INDUSTRY_FALLBACK_TOPICS.get(norm, []))
+    return matched[:3]
+
+
+async def verify_achievement_ib(
+    kind: str,
+    proof_url_or_code: str,
+    requested_topics: List[str],
+    title: str = "",
+    industry: Optional[str] = None,
+) -> dict:
     """
-    Мини-контур ИБ-верификации достижений (по запросу эксперта Т-Банка Михаила):
+    Мини-контур ИБ-верификации достижений:
     - github: живая проверка публичного репозитория через GitHub API (существование, размер, языки)
-    - olympiad: проверка формата кода реестра РСОШ/ГИР + статус 'pending' до официальной сверки
+    - olympiad: поддержка дипломов с кодом РСОШ/ГИР, ссылкой на протокол ИЛИ без кода (бумажный диплом);
+      льгота БВИ/+баллы активируется только после официального подтверждения
+    - certificate: поддержка ссылки/ID или добавления без кода в портфолио
     """
     proof = (proof_url_or_code or "").strip()
+    resolved_topics = list(requested_topics) if requested_topics else infer_achievement_topics(title, kind, industry)
 
     if kind == "github":
         m = re.fullmatch(r"https://github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9_.-]+)/?", proof)
         if not m:
             return {
                 "status": "rejected",
-                "details": "Некорректная ссылка GitHub. Ожидается формат https://github.com/owner/repo",
+                "details": "Некорректная ссылка GitHub. Укажите адрес вида https://github.com/user/project",
                 "covered_topics": [],
                 "bonus_points": 0,
             }
@@ -681,7 +1084,7 @@ async def verify_achievement_ib(kind: str, proof_url_or_code: str, requested_top
                 if size_kb == 0:
                     return {
                         "status": "rejected",
-                        "details": "Репозиторий найден, но он пустой (0 КБ) — не засчитывается как проект.",
+                        "details": "Репозиторий найден, но он пустой — добавьте код и попробуйте снова.",
                         "covered_topics": [],
                         "bonus_points": 0,
                     }
@@ -693,7 +1096,7 @@ async def verify_achievement_ib(kind: str, proof_url_or_code: str, requested_top
                 if languages.intersection(("sql", "plpgsql", "tsql", "plsql")):
                     detected.append("sql_db")
                 pushed = str(data.get("pushed_at") or "")[:10]
-                details = f"Публичный репозиторий {owner}/{repo} подтверждён через GitHub ({size_kb} КБ)."
+                details = f"Публичный репозиторий {owner}/{repo} проверен через GitHub ({size_kb} КБ)."
                 if pushed:
                     details += f" Последнее обновление: {pushed}."
                 return {
@@ -705,7 +1108,7 @@ async def verify_achievement_ib(kind: str, proof_url_or_code: str, requested_top
             elif resp.status_code == 404:
                 return {
                     "status": "rejected",
-                    "details": f"Репозиторий {owner}/{repo} не найден или приватный (404). Откройте доступ для верификации.",
+                    "details": f"Репозиторий {owner}/{repo} не найден или скрыт настройками приватности. Сделайте его публичным для проверки.",
                     "covered_topics": [],
                     "bonus_points": 0,
                 }
@@ -713,47 +1116,54 @@ async def verify_achievement_ib(kind: str, proof_url_or_code: str, requested_top
                 # Rate limit — переводим в pending, не падаем
                 return {
                     "status": "pending",
-                    "details": f"GitHub API временно ограничил запрос (HTTP {resp.status_code}). Репозиторий {owner}/{repo} можно проверить повторно.",
+                    "details": f"GitHub временно ограничил число проверок. Репозиторий {owner}/{repo} сохранён — проверить его можно чуть позже.",
                     "covered_topics": requested_topics or ["git_workflow"],
                     "bonus_points": 0,
                 }
         except Exception:
             return {
                 "status": "pending",
-                "details": f"Офлайн-режим: ссылка {owner}/{repo} прошла валидацию формата и ожидает сетевой сверки GitHub API.",
+                "details": f"Не удалось связаться с GitHub прямо сейчас — ссылка на {owner}/{repo} сохранена и ожидает проверки.",
                 "covered_topics": requested_topics or ["git_workflow"],
                 "bonus_points": 0,
             }
 
     if kind == "olympiad":
-        # Проверка формата кода реестра РСОШ/ГИР (например: RSOSH-2026-10452 или 10+ символов)
-        if re.match(r"^(RSOSH|GIR|VSOSH|OLYMP)-20[0-9]{2}-[0-9]{4,8}$", proof.upper()):
+        # 1) Код реестра РСОШ/ГИР/ВсОШ или ссылка/номер — сохраняем как заметку, темы сразу закрывают план
+        if re.match(r"^(RSOSH|GIR|VSOSH|OLYMP)-20[0-9]{2}-[0-9]{4,8}$", proof.upper()) or proof.lower().startswith(("http://", "https://")) or len(proof) >= 4:
             return {
                 "status": "pending",
-                "details": "Формат кода принят. Диплом ожидает сверки с официальным реестром.",
-                "covered_topics": requested_topics,
+                "details": "Учтено в плане подготовки. Номер или ссылка сохранены — официальные льготы и дополнительные баллы при поступлении подтверждает приёмная комиссия вуза.",
+                "covered_topics": resolved_topics,
                 "bonus_points": 0,
             }
-        elif len(proof) >= 5:
+        # 2) На дипломе нет номера (школьный/региональный этап, бумажный бланк)
+        if not proof:
             return {
                 "status": "pending",
-                "details": "Диплом принят со статусом «Ожидает подтверждения»: чтобы исключить сгенерированные сертификаты, льгота БВИ активируется после сверки номера в реестре РСОШ / ГИР (формат RSOSH-2026-12345).",
-                "covered_topics": requested_topics,
+                "details": "Учтено в плане подготовки. Официальные льготы и дополнительные баллы при поступлении подтверждает приёмная комиссия вуза по оригиналу диплома.",
+                "covered_topics": resolved_topics,
                 "bonus_points": 0,
             }
-        else:
-            return {
-                "status": "rejected",
-                "details": "Укажите номер диплома в реестре РСОШ/ГИР или ссылку на протокол олимпиады.",
-                "covered_topics": [],
-                "bonus_points": 0,
-            }
+        return {
+            "status": "rejected",
+            "details": "Номер слишком короткий. Укажите полный номер диплома, ссылку на протокол или оставьте поле пустым.",
+            "covered_topics": [],
+            "bonus_points": 0,
+        }
 
     # certificate / course
+    if not proof:
+        return {
+            "status": "pending",
+            "details": "Сертификат учтён в плане подготовки. При подаче документов или отклике на стажировку приложите копию сертификата.",
+            "covered_topics": resolved_topics,
+            "bonus_points": 0,
+        }
     return {
         "status": "pending" if len(proof) >= 4 else "rejected",
-        "details": "Сертификат добавлен в портфолио со статусом «Ожидает подтверждения»." if len(proof) >= 4 else "Добавьте ссылку или ID сертификата.",
-        "covered_topics": requested_topics,
+        "details": "Сертификат учтён в плане подготовки. Номер или ссылка сохранены в вашем портфолио." if len(proof) >= 4 else "Номер слишком короткий. Укажите полную ссылку, номер сертификата или оставьте поле пустым.",
+        "covered_topics": resolved_topics if len(proof) >= 4 else [],
         "bonus_points": 0,
     }
 
@@ -829,9 +1239,9 @@ def run_metrics_benchmark(db: Session) -> dict:
             db.add(prof)
             db.flush()
 
-            ev = evaluate_programs(db, prof, include_rejected=True, include_demo=True)
+            ev = evaluate_programs(db, prof, include_rejected=True, include_demo=True, include_directory=False)
             recs = ev["recommended"]
-            eff_role = "school" if prof.role == "parent" else prof.role
+            eff_role = ("spo" if prof.grade is None else "school") if prof.role == "parent" else prof.role
 
             # Проверка инвариантов выполнимости
             profile_ok = len(recs) > 0

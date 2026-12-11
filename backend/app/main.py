@@ -15,17 +15,22 @@ from sqlalchemy.exc import IntegrityError
 
 from .database import get_db
 from .maintenance import benchmark, database_lock, initialize_database
-from .models import AuthSession, User, Profile, Program, Topic, UserPlan, PlanStep, Achievement, RuleSnapshot, ProgramSourceCheck, ProfileShare
+from .models import AuthSession, User, Profile, Program, Topic, UserPlan, PlanStep, Achievement, RuleSnapshot, ProgramSourceCheck, ProfileShare, utc_now
 from .schemas import (
-    RegisterRequest, LoginRequest, ProfilePayload, PlanBuildRequest,
+    RegisterRequest, LoginRequest, AccountUpdateRequest, ProfilePayload, PlanBuildRequest,
     HoursUpdateRequest, StepToggleRequest, AchievementCreateRequest,
     SyntheticVuzSwitchRequest, AgentCheckRequest, QuizRequest, ProfileImportRequest
 )
 from .auth import EXAMPLE_COOKIE, InvalidSession, create_session, get_optional_user, hash_password, revoke_session, verify_password
-from .catalog_data import INDUSTRIES, QUIZ_QUESTIONS, FGOS_SPECIALTIES, CITIES, evaluate_quiz
+from .catalog_data import (
+    INDUSTRIES, QUIZ_QUESTIONS, QUIZ_INTERESTS, VUZ_ADMISSION_TRACKS,
+    EGE_SUBJECTS, INDUSTRY_EGE_SUBJECTS,
+    SKILLS_CATALOG, FGOS_SPECIALTIES, CITIES,
+    evaluate_quiz, evaluate_adaptive_quiz, normalize_industry,
+)
 from .engine import (
     evaluate_programs, build_or_recalculate_plan,
-    verify_achievement_ib
+    verify_achievement_ib, infer_achievement_topics,
 )
 from .synthetic_vuz import (
     SYNTHETIC_VERSIONS, get_synthetic_version, set_synthetic_version, render_synthetic_html
@@ -38,6 +43,7 @@ from .request_security import RequestSecurity, client_ip, limits
 
 logger = logging.getLogger(__name__)
 quiz_advice_cache = {}
+QUIZ_ADVICE_CACHE_MAX = 500
 
 
 @asynccontextmanager
@@ -69,7 +75,7 @@ async def invalid_session(_request: Request, error: InvalidSession):
 
 @app.exception_handler(RequestValidationError)
 async def validation_error(_request: Request, _error: RequestValidationError):
-    return JSONResponse({"detail": "Проверь заполнение полей."}, status_code=422)
+    return JSONResponse({"detail": "Проверьте заполнение полей."}, status_code=422)
 
 
 @app.middleware("http")
@@ -106,12 +112,19 @@ def _serialize_profile(p: Profile) -> dict:
         "grade": p.grade,
         "fgos_code": p.fgos_code,
         "fgos_name": p.fgos_name,
-        "industry": p.industry,
+        "industry": normalize_industry(p.industry),
         "target_profession": p.target_profession,
         "goal_mode": p.goal_mode,
+        "vuz_admission_track": p.vuz_admission_track,
         "city": p.city,
+        "relocation_pref": p.relocation_pref or "home",
+        "needs_dorm": bool(p.needs_dorm),
         "format_pref": p.format_pref,
         "gpa": p.gpa,
+        "ege_subjects": p.ege_subjects or [],
+        "mock_ege_score": p.mock_ege_score,
+        "paid_internship_only": bool(p.paid_internship_only),
+        "has_resume": bool(p.has_resume),
         "budget_rub": p.budget_rub,
         "hours_per_week": p.hours_per_week,
         "target_year": p.target_year,
@@ -215,6 +228,40 @@ def _serialize_achievement(a: Achievement) -> dict:
     }
 
 
+def _active_plan(db: Session, profile_id: int) -> Optional[UserPlan]:
+    return (
+        db.query(UserPlan)
+        .filter(UserPlan.profile_id == profile_id, UserPlan.archived_at.is_(None))
+        .order_by(UserPlan.id.desc())
+        .first()
+    )
+
+
+def _serialize_plan_history(db: Session, profile_id: int) -> list[dict]:
+    archived = (
+        db.query(UserPlan)
+        .filter(UserPlan.profile_id == profile_id, UserPlan.archived_at.isnot(None))
+        .order_by(UserPlan.archived_at.desc(), UserPlan.id.desc())
+        .limit(10)
+        .all()
+    )
+    items = []
+    for pl in archived:
+        steps = db.query(PlanStep).filter(PlanStep.plan_id == pl.id).all()
+        progs = db.query(Program).filter(Program.id.in_(pl.selected_program_ids or [])).all()
+        items.append({
+            "id": pl.id,
+            "archived_at": pl.archived_at.isoformat() if pl.archived_at else None,
+            "done_count": sum(1 for s in steps if s.status == "done"),
+            "total_steps": len(steps),
+            "programs": [
+                {"id": pr.id, "institution": pr.institution, "title": pr.title, "city": pr.city, "type": pr.type}
+                for pr in progs
+            ],
+        })
+    return items
+
+
 # --- Health & Synthetic University HTML ---
 
 @app.get("/api/health")
@@ -232,27 +279,41 @@ def synthetic_vuz_page(db: Session = Depends(get_db)):
 
 @app.get("/api/catalog/meta")
 def catalog_meta(db: Session = Depends(get_db)):
+    from .directory import russian_cities_base
+
     topics = db.query(Topic).all()
+    all_cities, _, _ = russian_cities_base()
+    top_cities = [c["name"] for c in all_cities[:120]] if all_cities else CITIES
     return {
         "demo_enabled": DEMO_ENABLED,
         "llm_available": LLM_AVAILABLE,
         "industries": INDUSTRIES,
         "quiz_questions": QUIZ_QUESTIONS,
+        "quiz_interests": QUIZ_INTERESTS,
+        "vuz_admission_tracks": VUZ_ADMISSION_TRACKS,
+        "ege_subjects": EGE_SUBJECTS,
+        "industry_ege_subjects": INDUSTRY_EGE_SUBJECTS,
+        "skills_catalog": SKILLS_CATALOG,
         "fgos_specialties": FGOS_SPECIALTIES,
-        "cities": CITIES,
+        "cities": top_cities,
+        "cities_total": len(all_cities) or len(CITIES),
         "topics": [{"id": t.id, "slug": t.slug, "title": t.title, "category": t.category, "hours": t.base_hours} for t in topics],
     }
 
 
 @app.post("/api/quiz/evaluate")
 async def quiz_evaluate(req: QuizRequest, request: Request, db: Session = Depends(get_db)):
-    result = evaluate_quiz(req.answers)
+    if req.selected_interests:
+        result = evaluate_adaptive_quiz(req.selected_interests, req.selected_options)
+        cache_key = (req.role, tuple(req.selected_interests), tuple(req.selected_options))
+    else:
+        result = evaluate_quiz(req.answers)
+        cache_key = (req.role, tuple(req.answers))
     if req.use_llm and LLM_AVAILABLE:
         user = get_optional_user(db, request)
         if not user or _guest(user) or _example(user):
-            raise HTTPException(401, "Войди, чтобы получить подсказку ИИ.")
+            raise HTTPException(401, "Войдите, чтобы получить подсказку ИИ.")
         limits.check((("quiz-llm-ip", client_ip(request)), 12, 60), (("quiz-llm-user", user.id), 5, 60))
-        cache_key = (req.role, tuple(req.answers))
         cached = quiz_advice_cache.get(cache_key)
         if cached and cached[0] > monotonic():
             result["ai_tip"] = cached[1]
@@ -265,6 +326,11 @@ async def quiz_evaluate(req: QuizRequest, request: Request, db: Session = Depend
             programs=[r["name"] for r in result["recommendations"]],
         )
         if advice:
+            if len(quiz_advice_cache) >= QUIZ_ADVICE_CACHE_MAX:
+                # Кэш ограничен: выкидываем самые старые записи, чтобы процесс не рос бесконечно.
+                expired = sorted(quiz_advice_cache, key=lambda k: quiz_advice_cache[k][0])[:len(quiz_advice_cache) // 2]
+                for key in expired:
+                    quiz_advice_cache.pop(key, None)
             quiz_advice_cache[cache_key] = (monotonic() + 1800, advice)
             result["ai_tip"] = advice
         logger.info("Quiz LLM finished in %.2fs (received advice=%s)", monotonic() - started, bool(advice))
@@ -303,7 +369,7 @@ def _profiles(db: Session, user: User, *, with_achievements=False) -> list:
 
 def _owned_profile(db: Session, profile_id: int, user: Optional[User], *, write=False) -> Profile:
     if not user:
-        raise HTTPException(401, "Войди, чтобы открыть профиль.")
+        raise HTTPException(401, "Войдите, чтобы открыть профиль.")
     prof = db.get(Profile, profile_id, with_for_update=write, populate_existing=write)
     if not prof or user.id not in (prof.user_id, prof.parent_user_id):
         raise HTTPException(status_code=404, detail="Профиль не найден")
@@ -313,7 +379,7 @@ def _owned_profile(db: Session, profile_id: int, user: Optional[User], *, write=
 def _owned_plan(db: Session, plan_id: int, request: Request) -> tuple:
     user = get_optional_user(db, request)
     if not user:
-        raise HTTPException(401, "Войди, чтобы открыть план.")
+        raise HTTPException(401, "Войдите, чтобы открыть план.")
     plan = db.get(UserPlan, plan_id)
     if not plan:
         raise HTTPException(status_code=404, detail="План не найден")
@@ -367,7 +433,7 @@ def auth_register(
         db.execute(delete(AuthSession).where(AuthSession.user_id == user.id))
     user.email = email
     user.password_hash = hash_password(req.password)
-    user.display_name = req.display_name.strip() or "Друг"
+    user.display_name = req.display_name.strip() or "Пользователь"
     user.role = req.role
     db.add(user)
     try:
@@ -423,6 +489,43 @@ def auth_logout(request: Request, response: Response, example_only: bool = False
     revoke_session(db, request, response, cookie=EXAMPLE_COOKIE if example_only else None)
     db.commit()
     return {"status": "ok"}
+
+
+@app.patch("/api/auth/me")
+def update_account(req: AccountUpdateRequest, request: Request, db: Session = Depends(get_db)):
+    """Обновление отображаемого имени и роли в личном кабинете авторизованного пользователя."""
+    user = get_optional_user(db, request)
+    if not user or _guest(user) or _example(user):
+        raise HTTPException(401, "Войдите в аккаунт, чтобы изменить данные профиля.")
+    if req.display_name is not None:
+        cleaned = req.display_name.strip()
+        if not cleaned:
+            raise HTTPException(422, "Укажите имя.")
+        user.display_name = cleaned
+    if req.role is not None and req.role != user.role:
+        user.role = req.role
+        user_profs = _profiles(db, user)
+        if user_profs:
+            primary = user_profs[0]
+            primary.role = req.role
+            if req.role == "spo":
+                primary.grade = None
+                primary.goal_mode = "combo" if primary.goal_mode == "college" else primary.goal_mode
+                primary.vuz_admission_track = None if primary.goal_mode == "internship" else (primary.vuz_admission_track or "vi_spo")
+            elif req.role == "school":
+                primary.grade = primary.grade or 9
+                primary.fgos_code = None
+                if primary.goal_mode in ("internship", "combo"):
+                    primary.goal_mode = "college"
+                primary.vuz_admission_track = "ege" if primary.goal_mode == "vuz" else None
+            elif req.role == "parent":
+                if not primary.label or primary.label == "Мой маршрут":
+                    primary.label = "Ребёнок"
+    db.commit()
+    return {
+        "user": _user_json(user),
+        "profiles": [_serialize_profile(p) for p in _profiles(db, user)],
+    }
 
 
 @app.post("/api/presets/{preset_key}", dependencies=[Depends(require_demo)])
@@ -509,7 +612,7 @@ def upsert_profile(
     if payload.id:
         prof = _owned_profile(db, payload.id, user, write=True)
     else:
-        if not user:
+        if not user or (_guest(user) and payload.role != user.role):
             user = _new_visitor(db, payload.role)
             token = create_session(db, user, request, response)
         if payload.role == "parent" and sum(p.role == "parent" for p in _profiles(db, user)) >= 2:
@@ -518,24 +621,38 @@ def upsert_profile(
         db.add(prof)
 
     for field in (
-        "label", "role", "grade", "fgos_code", "fgos_name", "industry",
-        "target_profession", "goal_mode", "city", "format_pref", "gpa",
+        "label", "role", "grade", "fgos_code", "fgos_name",
+        "target_profession", "goal_mode", "vuz_admission_track", "city",
+        "relocation_pref", "needs_dorm", "format_pref", "gpa",
+        "ege_subjects", "mock_ege_score", "paid_internship_only", "has_resume",
         "budget_rub", "hours_per_week", "target_year", "interests", "skills", "quiz_answers"
     ):
         setattr(prof, field, getattr(payload, field))
+    prof.industry = normalize_industry(payload.industry)
+    if user and _guest(user) and payload.role != user.role:
+        user.role = payload.role
     db.flush()
     evaluation = evaluate_programs(db, prof, include_rejected=True)
-    plan = db.query(UserPlan).filter_by(profile_id=prof.id).order_by(UserPlan.id.desc()).first()
+    plan = _active_plan(db, prof.id)
     if plan and plan.selected_program_ids:
         eligible = {entry["id"] for entry in evaluation["recommended"]}
         if set(plan.selected_program_ids) <= eligible:
-            build_or_recalculate_plan(db, prof, plan.selected_program_ids, commit=False)
+            plan = build_or_recalculate_plan(db, prof, plan.selected_program_ids, commit=False)
         else:
             plan.status = "needs_review"
-            plan.alert_title = "Проверь цели после изменения анкеты"
-            plan.alert_message = "Часть целей вышла за заданные условия. Выбери подходящие варианты, чтобы обновить план."
+            plan.alert_title = "Проверьте цели после изменения анкеты"
+            plan.alert_message = "Часть целей вышла за заданные условия. Выберите подходящие варианты, чтобы обновить план."
     db.commit()
-    return {"profile": _serialize_profile(prof), "evaluation": evaluation, "token": token}
+    achs = db.query(Achievement).filter(Achievement.profile_id == prof.id).order_by(Achievement.id.desc()).all()
+    return {
+        "profile": _serialize_profile(prof),
+        "profiles": [_serialize_profile(p) for p in _profiles(db, user)],
+        "evaluation": evaluation,
+        "plan": _serialize_plan(db, plan) if plan else None,
+        "plan_history": _serialize_plan_history(db, prof.id),
+        "achievements": [_serialize_achievement(a) for a in achs],
+        "token": token,
+    }
 
 
 @app.get("/api/profiles/{profile_id}")
@@ -544,12 +661,55 @@ def get_profile_bundle(
 ):
     prof = _owned_profile(db, profile_id, get_optional_user(db, request))
     eval_res = evaluate_programs(db, prof, include_rejected=True)
-    plan = db.query(UserPlan).filter(UserPlan.profile_id == prof.id).order_by(UserPlan.id.desc()).first()
+    plan = _active_plan(db, prof.id)
     achs = db.query(Achievement).filter(Achievement.profile_id == prof.id).order_by(Achievement.id.desc()).all()
     return {
         "profile": _serialize_profile(prof),
         "evaluation": eval_res,
         "plan": _serialize_plan(db, plan) if plan else None,
+        "plan_history": _serialize_plan_history(db, prof.id),
+        "achievements": [_serialize_achievement(a) for a in achs],
+    }
+
+
+@app.post("/api/profiles/{profile_id}/archive-plan")
+def archive_active_plan(
+    profile_id: int, request: Request, db: Session = Depends(get_db),
+):
+    """Переносит текущий план в историю («Я передумал / сменить цель»), сохраняя весь прогресс в архиве."""
+    user = get_optional_user(db, request)
+    prof = _owned_profile(db, profile_id, user, write=True)
+    active = _active_plan(db, prof.id)
+    if active:
+        active.archived_at = utc_now()
+        db.commit()
+    achs = db.query(Achievement).filter(Achievement.profile_id == prof.id).order_by(Achievement.id.desc()).all()
+    return {
+        "profile": _serialize_profile(prof),
+        "evaluation": evaluate_programs(db, prof, include_rejected=True),
+        "plan": None,
+        "plan_history": _serialize_plan_history(db, prof.id),
+        "achievements": [_serialize_achievement(a) for a in achs],
+    }
+
+
+@app.post("/api/plans/{plan_id}/restore")
+def restore_archived_plan(
+    plan_id: int, request: Request, db: Session = Depends(get_db),
+):
+    """Возвращает план из истории в активные; прежний активный план сохраняется в историю."""
+    plan, prof = _owned_plan(db, plan_id, request)
+    current = _active_plan(db, prof.id)
+    if current and current.id != plan.id:
+        current.archived_at = utc_now()
+    plan.archived_at = None
+    db.commit()
+    achs = db.query(Achievement).filter(Achievement.profile_id == prof.id).order_by(Achievement.id.desc()).all()
+    return {
+        "profile": _serialize_profile(prof),
+        "evaluation": evaluate_programs(db, prof, include_rejected=True),
+        "plan": _serialize_plan(db, plan),
+        "plan_history": _serialize_plan_history(db, prof.id),
         "achievements": [_serialize_achievement(a) for a in achs],
     }
 
@@ -592,16 +752,25 @@ def import_profile(
         raise HTTPException(status_code=404, detail="Код уже использован")
     prof = Profile(
         user_id=user.id, role="parent", label="Ребёнок",
-        industry=original.industry, grade=original.grade, city=original.city,
+        industry=normalize_industry(original.industry), grade=original.grade, city=original.city,
         target_year=original.target_year, goal_mode=original.goal_mode,
+        vuz_admission_track=original.vuz_admission_track,
+        relocation_pref=original.relocation_pref or "home",
+        needs_dorm=bool(original.needs_dorm),
         budget_rub=original.budget_rub, hours_per_week=original.hours_per_week,
     )
     db.add(prof)
     db.flush()
-    original_plan = db.query(UserPlan).filter_by(profile_id=original.id).order_by(UserPlan.id.desc()).first()
+    original_plan = _active_plan(db, original.id)
     if original_plan:
-        allowed = {row["id"] for row in evaluate_programs(db, prof, include_rejected=False)["recommended"]}
-        programs = [program_id for program_id in original_plan.selected_program_ids if program_id in allowed]
+        allowed = {row["id"] for row in evaluate_programs(db, prof, include_rejected=False, include_directory=False)["recommended"]}
+        registry_ids = {
+            row[0] for row in db.query(Program.id).filter(
+                Program.id.in_(original_plan.selected_program_ids or []),
+                Program.status == "registry",
+            )
+        }
+        programs = [program_id for program_id in original_plan.selected_program_ids if program_id in (allowed | registry_ids)]
         if programs:
             build_or_recalculate_plan(db, prof, programs, commit=False)
     db.commit()
@@ -616,11 +785,18 @@ def api_evaluate_programs(payload: ProfilePayload, db: Session = Depends(get_db)
         role=payload.role,
         grade=payload.grade,
         fgos_code=payload.fgos_code,
-        industry=payload.industry,
+        industry=normalize_industry(payload.industry),
         goal_mode=payload.goal_mode,
+        vuz_admission_track=payload.vuz_admission_track,
         city=payload.city,
+        relocation_pref=payload.relocation_pref,
+        needs_dorm=payload.needs_dorm,
         format_pref=payload.format_pref,
         gpa=payload.gpa,
+        ege_subjects=payload.ege_subjects,
+        mock_ege_score=payload.mock_ege_score,
+        paid_internship_only=payload.paid_internship_only,
+        has_resume=payload.has_resume,
         budget_rub=payload.budget_rub,
         hours_per_week=payload.hours_per_week,
         target_year=payload.target_year,
@@ -647,22 +823,41 @@ def api_build_plan(
         if not user:
             user = _new_visitor(db, req.profile.role)
             token = create_session(db, user, request, response)
-        prof = Profile(user_id=user.id, **req.profile.model_dump(exclude={"id"}))
+        prof = Profile(
+            user_id=user.id,
+            **{**req.profile.model_dump(exclude={"id"}), "industry": normalize_industry(req.profile.industry)},
+        )
         db.add(prof)
         db.flush()
     else:
         raise HTTPException(status_code=400, detail="Выберите профиль")
 
-    evaluation = evaluate_programs(db, prof, include_rejected=False)
+    from .directory import materialize_directory_program
+
+    evaluation = evaluate_programs(db, prof, include_rejected=False, include_directory=False)
     eligible = {c["id"] for c in evaluation["recommended"]}
-    ids = list(dict.fromkeys(req.program_ids))
+    curated_ids = list(dict.fromkeys(req.program_ids))
+    if curated_ids and not set(curated_ids) <= eligible:
+        raise HTTPException(status_code=422, detail="Выберите от одной до трёх подходящих целей")
+
+    directory_ids = list(dict.fromkeys(d.strip() for d in req.directory_ids if d and d.strip()))
+    if len(curated_ids) + len(directory_ids) > 3:
+        raise HTTPException(status_code=422, detail="Для общего плана можно выбрать не более трёх целей")
+
+    registry_ids = [materialize_directory_program(db, dir_id, prof).id for dir_id in directory_ids]
+    ids = list(dict.fromkeys([*curated_ids, *registry_ids]))
     if not ids:
         ids = [c["id"] for c in evaluation["recommended"][:2]]
-    if not ids or not set(ids) <= eligible:
+    if not ids:
         raise HTTPException(status_code=422, detail="Выберите от одной до трёх подходящих целей")
 
     plan = build_or_recalculate_plan(db, prof, ids, trigger_reason="goals_changed")
-    return {"profile": _serialize_profile(prof), "plan": _serialize_plan(db, plan), "token": token}
+    return {
+        "profile": _serialize_profile(prof),
+        "plan": _serialize_plan(db, plan),
+        "plan_history": _serialize_plan_history(db, prof.id),
+        "token": token,
+    }
 
 
 @app.patch("/api/plans/{plan_id}/hours")
@@ -708,9 +903,15 @@ async def api_add_achievement(
     db: Session = Depends(get_db),
 ):
     user = get_optional_user(db, request)
-    _owned_profile(db, profile_id, user)
+    prof_read = _owned_profile(db, profile_id, user)
 
-    ib_res = await verify_achievement_ib(req.kind, req.proof_url_or_code, req.covered_topic_slugs)
+    ib_res = await verify_achievement_ib(
+        req.kind,
+        req.proof_url_or_code,
+        req.covered_topic_slugs,
+        title=req.title,
+        industry=prof_read.industry,
+    )
     prof = _owned_profile(db, profile_id, user, write=True)
     ach = Achievement(
         profile_id=prof.id,
@@ -725,10 +926,15 @@ async def api_add_achievement(
     db.add(ach)
     db.flush()
 
-    # Автоматическая перестройка плана, если достижение верифицировано!
+    # Автоматическая перестройка плана: закрываем освоенные темы сразу после добавления диплома, сертификата или GitHub
     plan_data = None
-    plan = db.query(UserPlan).filter(UserPlan.profile_id == prof.id).order_by(UserPlan.id.desc()).first()
-    if plan and ach.verification_status == "verified":
+    plan = _active_plan(db, prof.id)
+    credits_plan = ach.verification_status == "verified" or (
+        ach.verification_status == "pending"
+        and ach.kind in ("olympiad", "certificate")
+        and bool(ach.covered_topic_slugs)
+    )
+    if plan and credits_plan:
         updated = build_or_recalculate_plan(
             db, prof, plan.selected_program_ids or [], trigger_reason="achievement_added", commit=False
         )
@@ -762,10 +968,10 @@ def api_demo_verify_achievement(
     ach.verification_details = "Подтверждено сверкой с реестром РСОШ/ГИР (демо-симуляция). Льгота +10 баллов активирована."
     ach.bonus_points = max(ach.bonus_points or 0, 10)
     if not ach.covered_topic_slugs:
-        ach.covered_topic_slugs = ["algorithms"]
+        ach.covered_topic_slugs = infer_achievement_topics(ach.title, ach.kind, prof.industry) or ["algorithms"]
     db.flush()
 
-    plan = db.query(UserPlan).filter(UserPlan.profile_id == prof.id).order_by(UserPlan.id.desc()).first()
+    plan = _active_plan(db, prof.id)
     plan_data = None
     if plan:
         updated = build_or_recalculate_plan(

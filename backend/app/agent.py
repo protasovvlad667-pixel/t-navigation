@@ -26,7 +26,7 @@ from .config import (
     LLM_API_KEY, LLM_BASE_URL, LLM_CONFIGURED, LLM_MODEL,
     LOCAL_DNS_PROXY_SUBNET, METRO_DIRECT_HOSTS, METRO_DIRECT_PROXY_URL,
 )
-from .models import Program, ProgramRequirement, ProgramSourceCheck, Topic, RuleSnapshot, UserPlan, Profile, plan_programs, utc_now
+from .models import Program, ProgramRequirement, ProgramSourceCheck, Topic, RuleSnapshot, UserPlan, plan_programs, utc_now
 from .seed import compute_rules_hash
 from .public_http import PublicHTTP, SourceUnavailable, bounded_body, source_host
 from .synthetic_vuz import render_synthetic_html, get_synthetic_version
@@ -153,12 +153,12 @@ async def generate_soft_advice_llm(role: str, interests: List[str], industry: st
         prompt = (
             f"Роль: {role}. Интересы: {', '.join(interests) or 'не указаны'}. "
             f"Направление: {industry}. Подобранные программы: {', '.join(programs[:3])}. "
-            "Напиши короткий вдохновляющий и практичный совет на 2 предложения на русском: с чего лучше начать на этой неделе. Без выдуманных фактов и цифр."
+            "Напишите короткий практичный совет на 2 предложения на русском с обращением на «Вы»: с чего лучше начать на этой неделе. Без выдуманных фактов и цифр."
         )
         resp = await client.chat.completions.create(
             model=LLM_MODEL,
             messages=[
-                {"role": "system", "content": "Ты дружелюбный наставник сервиса Т-Навигация. Пиши кратко, по делу, на русском."},
+                {"role": "system", "content": "Вы вежливый наставник сервиса Т-Навигация. Обращайтесь к пользователю на «Вы», пишите кратко и по делу на русском."},
                 {"role": "user", "content": prompt},
             ],
         )
@@ -300,9 +300,12 @@ async def _fetch_sources(programs):
                 fingerprint = hashlib.sha256(json.dumps([plain, links], ensure_ascii=False).encode()).hexdigest()
                 return url, (fingerprint, plain[:1200], markup)
             except (aiohttp.ClientError, SourceUnavailable, TimeoutError, OSError, LookupError, ValueError) as error:
-                logger.info("Source check failed for %s (%s)", source_host(url), type(error).__name__)
+                logger.debug("Source check unavailable for %s (%s)", source_host(url), type(error).__name__)
                 return url, (None, None, None)
-        return dict(await asyncio.gather(*(fetch(url) for url in urls)))
+        results = dict(await asyncio.gather(*(fetch(url) for url in urls)))
+        reachable = sum(1 for fp, _, _ in results.values() if fp is not None)
+        logger.info("Program source check finished: %s checked, %s reachable, %s unavailable", len(results), reachable, len(results) - reachable)
+        return results
 
 
 async def run_monitoring_agent(
@@ -415,7 +418,7 @@ async def run_monitoring_agent(
 
                 affected_plans = (
                     db.query(UserPlan).options(joinedload(UserPlan.profile), selectinload(UserPlan.steps))
-                    .join(plan_programs).filter(plan_programs.c.program_id == prog.id)
+                    .join(plan_programs).filter(plan_programs.c.program_id == prog.id, UserPlan.archived_at.is_(None))
                 )
                 for plan in affected_plans:
                     done_before = sum(step.status == "done" for step in plan.steps)
@@ -496,7 +499,7 @@ async def run_monitoring_agent(
                 db.flush()
             if changed or deadline_changed:
                 affected_plans = (db.query(UserPlan).options(joinedload(UserPlan.profile))
-                                  .join(plan_programs).filter(plan_programs.c.program_id == prog.id))
+                                  .join(plan_programs).filter(plan_programs.c.program_id == prog.id, UserPlan.archived_at.is_(None)))
                 for plan in affected_plans:
                     if deadline_changed:
                         build_or_recalculate_plan(
@@ -509,7 +512,7 @@ async def run_monitoring_agent(
                         if plan.status == "ok":
                             plan.status = "needs_review"
                         plan.alert_title = f"Обновилась страница «{prog.institution}»"
-                        plan.alert_message = "Сверь условия по ссылке в целях. Шаги плана сохранены."
+                        plan.alert_message = "Сверьте условия по ссылке в целях. Шаги плана сохранены."
             events.append({
                 "program_id": prog.id, "institution": prog.institution,
                 "changed": changed or deadline_changed, "parser_mode": "structured_source" if deadline_changed else check.status,
